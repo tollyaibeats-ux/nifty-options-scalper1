@@ -1,0 +1,773 @@
+"""Trading engine for BUYING NIFTY weekly options.
+
+scan NIFTY (futures) -> classify market (up / down / range / dead / chaos) -> run only
+the strategies allowed in that regime -> event / expiry / VIX checks -> pick CE (bullish)
+or PE (bearish) -> size in lots -> buy -> protective SL at broker -> monitor
+(premium target, premium stop, underlying invalidation, time stop, square-off)
+-> sell -> record.
+
+Principles
+* An order is only "filled" when the broker says so (polled status, filled qty, avg price).
+* Unfilled / rejected entries are NOT completed trades (but count as order attempts).
+* Every entry gets a resting SL order at the broker immediately after the fill;
+  if that cannot be placed, the position is closed at once.
+* BUY side only: the engine never opens a short; brokers refuse oversized SELLs.
+* Idempotency: deterministic intent key, stored before sending and used as the order tag.
+* Any position/order mismatch with the broker halts new entries.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from collections import deque
+from datetime import date, datetime, time, timedelta
+from typing import Optional
+
+from .backtest import compute_metrics
+from .broker.base import Broker, BrokerError
+from .broker.paper import PaperBroker
+from .charges import net_pnl, target_price_for_net
+from .config import Settings
+from .filters import (OptionQuote, breakeven_price, compute_target, trail_stop, PlanContext, breakeven_win_rate, build_option_plan, event_block, expiry_block,
+                      load_events, routed_scan)
+from .indicators import build_features
+from .marketdata import UNDERLYING, MarketHub
+from .models import OrderUpdate, PositionState, Side, TradePlan, TradeRecord
+from .options import option_type_for, pick_strike
+from .risk import RiskManager
+from .store import Store
+from .tick_recorder import TickRecorder
+from .strategies import GROUPS, NAMES
+
+log = logging.getLogger("engine")
+LIVE_CONFIRM_PHRASE = "I UNDERSTAND REAL MONEY IS AT RISK"
+
+
+class Engine:
+    def __init__(self, settings: Settings, store: Store, feed, broker: Broker):
+        self.s = settings
+        self.store = store
+        self.feed = feed
+        self.broker = broker
+        self.hub = MarketHub()
+        self.risk = RiskManager(settings)
+        self.mode = "live" if broker.is_live else "paper"
+        self.running = False
+        self.phase = "IDLE"            # IDLE | ENTRY_PENDING | OPEN | EXITING | EXIT_FAILED
+        self.pos: Optional[PositionState] = None
+        self.signals: deque = deque(maxlen=40)
+        self.note = ""
+        self.regime: dict = {}
+        self.events = load_events(settings.events_file)
+        self.lock = asyncio.Lock()
+        self._last_minute: Optional[datetime] = None
+        self._last_sl_check = 0.0
+        self._breach_since: Optional[datetime] = None
+        self._broker_bad_since: Optional[datetime] = None
+        self._perf_cache: dict = {}
+        self._tasks: list[asyncio.Task] = []
+        self._last_fast_scan = 0.0
+        self._order_events: dict[str, asyncio.Event] = {}
+        # simulated prices are not worth keeping; real Kite ticks are
+        self.recorder = TickRecorder(settings.tick_dir) if (settings.record_ticks and not feed.is_simulated) else None
+        self._logged_keys: set = set()
+
+    # =============================================================== lifecycle
+    def now(self) -> datetime:
+        return self.feed.clock.now()
+
+    @property
+    def chain(self):
+        return getattr(self.feed, "chain", None)
+
+    def on_order_update(self, order_id: str) -> None:
+        """Broker pushed an order change (Kite WebSocket order update / paper fill): wake any waiter now."""
+        ev = self._order_events.get(str(order_id))
+        if ev is not None:
+            ev.set()
+
+    async def start(self) -> None:
+        if hasattr(self.broker, "listeners"):
+            self.broker.listeners.append(self.on_order_update)
+        if hasattr(self.feed, "order_update_cb"):
+            self.feed.order_update_cb = self.on_order_update
+        await asyncio.to_thread(self.feed.seed_history, self.hub)
+        self._refresh_perf()
+        self._recenter_chain()
+        self._tasks = [asyncio.create_task(self.feed.run(self._on_tick)),
+                       asyncio.create_task(self._timer_loop()),
+                       asyncio.create_task(self._reconcile_loop())]
+        if self.recorder is not None:
+            self._tasks.append(asyncio.create_task(self.recorder.run()))
+        self.event("INFO", f"engine started ({self.mode}, data={'SIMULATED' if self.feed.is_simulated else 'KITE'})")
+
+    async def stop(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+
+    def event(self, level: str, msg: str) -> None:
+        log.log(logging.CRITICAL if level == "CRIT" else logging.WARNING if level == "WARN" else logging.INFO, msg)
+        try:
+            self.store.event(self.now(), level, msg)
+        except Exception:
+            log.exception("event store failed")
+
+    # =============================================================== data
+    def _on_tick(self, tick, vol) -> None:
+        self.hub.update(tick, vol)
+        if self.recorder is not None:
+            self.recorder.add(tick)
+        if isinstance(self.broker, PaperBroker):
+            self.broker.on_tick(tick.symbol, tick.ltp)
+        if self.pos and tick.symbol == self.pos.symbol:
+            p = self.pos
+            p.ltp = tick.ltp
+            p.unrealized = round(net_pnl(p.entry_price, tick.ltp, p.qty, 0.0, self.s.brokerage_per_order)[0], 2)
+
+    def _spot(self) -> Optional[float]:
+        t = self.hub.last_tick.get(self.s.index_symbol) or self.hub.last_tick.get(UNDERLYING)
+        if t:
+            return t.ltp
+        df = self.hub.frame(self.s.index_symbol)
+        return float(df["close"].iloc[-1]) if len(df) else None
+
+    def _expiry(self, d: date) -> Optional[date]:
+        return self.chain.nearest_expiry(d) if self.chain else None
+
+    def oi_levels(self) -> Optional[dict]:
+        """Strike with the most PUT open interest below spot = support; most CALL OI above = resistance."""
+        spot = self._spot()
+        if not self.chain or spot is None:
+            return None
+        exp = self._expiry(self.now().date())
+        if exp is None:
+            return None
+        best_put, best_call = (None, 0), (None, 0)
+        for o in self.chain.around(exp, spot, self.s.strike_step, self.s.chain_width):
+            oi = self.hub.oi.get(o.tradingsymbol, 0)
+            if o.opt_type == "PE" and o.strike < spot and oi > best_put[1]:
+                best_put = (o.strike, oi)
+            if o.opt_type == "CE" and o.strike > spot and oi > best_call[1]:
+                best_call = (o.strike, oi)
+        if best_put[0] is None or best_call[0] is None:
+            return None
+        fut = self.hub.last_tick.get(UNDERLYING)
+        idx = self.hub.last_tick.get(self.s.index_symbol)
+        basis = (fut.ltp - idx.ltp) if (fut and idx) else 0.0
+        return {"support": best_put[0], "resistance": best_call[0], "basis": round(basis, 2),
+                "put_oi": best_put[1], "call_oi": best_call[1]}
+
+    def _recenter_chain(self) -> None:
+        """Keep the options around ATM subscribed so quotes are ready when a signal fires."""
+        spot = self._spot()
+        if not self.chain or spot is None:
+            return
+        exp = self._expiry(self.now().date())
+        if exp is None:
+            return
+        syms = [o.tradingsymbol for o in self.chain.around(exp, spot, self.s.strike_step, self.s.chain_width)]
+        if self.pos:
+            syms.append(self.pos.symbol)
+        self.feed.ensure_options(syms)
+
+    async def _timer_loop(self) -> None:
+        while True:
+            try:
+                await self._tick_timer()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.exception("timer loop error")
+                self.risk.halt(f"internal error: {e}")
+                self.event("CRIT", f"internal error, entries halted: {e}")
+            await asyncio.sleep(0.1)
+
+    async def _tick_timer(self) -> None:
+        now = self.now()
+        minute = now.replace(second=0, microsecond=0)
+        if self.pos is not None and self.phase in ("OPEN", "EXIT_FAILED"):
+            await self._monitor(now)
+        if self._last_minute is None or minute > self._last_minute:
+            self.hub.flush(now)
+            self._last_minute = minute
+            self._logged_keys.clear()
+            self._recenter_chain()
+            if self.phase == "IDLE":
+                await self._scan(now)
+            return
+        # fast mode: re-check the still-forming candle every few seconds so entries happen
+        # the moment a level breaks, not up to a minute later at the candle close
+        s = self.s
+        loop_t = asyncio.get_running_loop().time()
+        if (s.fast_mode and self.phase == "IDLE" and (now - minute).total_seconds() >= s.fast_min_bar_sec
+                and loop_t - self._last_fast_scan >= s.fast_eval_sec):
+            self._last_fast_scan = loop_t
+            await self._scan(now, provisional=True)
+
+    # =============================================================== scanning
+    def _vix_block(self) -> str:
+        df = self.hub.frame(self.s.vix_symbol)
+        t = self.hub.last_tick.get(self.s.vix_symbol)
+        if df.empty or not t:
+            return ""
+        today = df[df.index.date == df.index[-1].date()]
+        if today.empty:
+            return ""
+        chg = (t.ltp / float(today["open"].iloc[0]) - 1) * 100
+        return f"India VIX spiking (+{chg:.1f}%)" if chg >= self.s.vix_spike_pct else ""
+
+    async def _scan(self, now: datetime, provisional: bool = False) -> None:
+        """provisional=True: evaluate the still-forming candle (fast mode). Its volume is
+        projected to a full minute so volume filters compare like with like."""
+        s = self.s
+        if not (s.trading_start <= now.time() <= s.last_entry):
+            self.note = "outside entry window"
+            return
+        minute = now.replace(second=0, microsecond=0)
+        expected_bar = minute - timedelta(minutes=1)
+        key = UNDERLYING if self.hub.bars.get(UNDERLYING) else s.index_symbol
+        snap = self.hub.snapshot(key)
+        if provisional:
+            cur = self.hub.current.get(key)
+            if not cur or cur["ts"] != minute:
+                return
+            elapsed = max(1.0, (now - minute).total_seconds())
+            forming = dict(cur)
+            forming["volume"] = cur["volume"] * 60.0 / elapsed
+            snap = snap + [forming]
+            expected_bar = minute
+        ctx = {"allow_short": True, "min_rs": 0.004, "open_settle_minutes": s.open_settle_minutes,
+               "open_window_end": s.open_window_end, "gap_min_pct": s.gap_min_pct}
+        oi = self.oi_levels()
+        if oi:
+            ctx.update(oi_support=oi["support"], oi_resistance=oi["resistance"], basis=oi["basis"])
+
+        def compute():
+            df = MarketHub.to_frame(snap)
+            if len(df) < 60 or df.index[-1] != expected_bar:
+                return None, None, "", [], ""
+            f = build_features(df, s.open_settle_minutes)
+            rows = list(f.itertuples())
+            sig, regime, why, conflict = routed_scan(rows, len(rows) - 1, "NIFTY", s, ctx)
+            return rows[-1], sig, regime, why, conflict
+
+        row, sig, regime, regime_why, conflict = await asyncio.to_thread(compute)
+        if row is None:
+            if not provisional:
+                self.note = "waiting for underlying data"
+            return
+        if provisional and sig is None:
+            return
+        if self.phase != "IDLE":      # something else started while we computed
+            return
+        nan = lambda x: x is None or (isinstance(x, float) and math.isnan(x))
+        rng = None
+        if regime == "RANGE":
+            rng = {"high": round(row.rng_high, 1), "low": round(row.rng_low, 1)}
+        if not provisional:
+            self.regime = {"regime": regime, "ok": regime in ("UP", "DOWN", "RANGE"), "reasons": regime_why,
+                           "range": rng, "oi": oi,
+                           "adx": None if nan(row.h_adx) else round(row.h_adx, 1),
+                           "atr_exp": None if nan(row.atr_exp) else round(row.atr_exp, 2),
+                           "vwap_crosses": None if nan(row.vwap_x) else int(row.vwap_x),
+                           "gap_pct": None if nan(row.gap_pct) else round(row.gap_pct * 100, 2)}
+        if conflict:
+            self._log_signal(now, "NIFTY", "-", "-", "rejected", [conflict])
+        if not sig:
+            return
+
+        reasons: list[str] = []
+        ok, why = self.risk.can_enter(now, "NIFTY", sig.side.value)
+        if not ok:
+            reasons.append(why)
+        expiry = self._expiry(now.date())
+        for blk in (event_block(now, self.events), expiry_block(now, expiry, s), self._vix_block()):
+            if blk:
+                reasons.append(blk)
+        if GROUPS.get(sig.strategy) == "range" and expiry == now.date() and not s.range_on_expiry_day:
+            reasons.append("range trades off on expiry day")
+        if not getattr(self.feed, "connected", True):
+            reasons.append("market data disconnected")
+        if not self.running:
+            reasons.append("auto-trading off")
+
+        typ = option_type_for(sig.side)
+        spot = self._spot() or sig.ref_price
+        choice = s.range_strike_choice if GROUPS.get(sig.strategy) == "range" else s.strike_choice
+        strike = pick_strike(spot, sig.side, s.strike_step, choice)
+        contract = self.chain.contract(expiry, strike, typ) if (self.chain and expiry) else None
+        extra = {"option": contract.tradingsymbol if contract else f"{int(strike)} {typ}", "opt_type": typ}
+        plan = None
+        if contract is None:
+            reasons.append("option contract not found")
+        else:
+            self.feed.ensure_options([contract.tradingsymbol])
+            qt = self.hub.last_tick.get(contract.tradingsymbol)
+            if qt is None:
+                reasons.append("waiting for option quote")
+            elif not reasons:
+                broker_ok = await asyncio.to_thread(self._broker_ok)
+                try:
+                    cash = await asyncio.to_thread(self.broker.available_cash)
+                except BrokerError:
+                    cash = 0.0
+                q = OptionQuote(contract, qt.ltp, qt.bid, qt.ask, self.hub.data_age(contract.tradingsymbol))
+                plan, preasons = build_option_plan(sig, q, s, PlanContext(cash, broker_ok, self.hub.data_age(key)))
+                reasons += preasons
+                if plan:
+                    extra.update({"lots": plan.lots, "qty": plan.qty, "entry": plan.entry_est, "stop": plan.stop,
+                                  "target": plan.target, "risk": round(plan.est_risk, 2),
+                                  "reward": round(plan.est_reward, 2), "breakeven_wr": round(breakeven_win_rate(plan), 3)})
+        if reasons:
+            self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "rejected", reasons, sig.reason, extra,
+                             provisional)
+            return
+        self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "accepted", [], sig.reason, extra, provisional)
+        await self._enter(plan, now)
+
+    def _log_signal(self, now, sym, strat, side, status, reasons, why="", extra=None, fast=False):
+        # fast mode re-checks every few seconds: log each setup/outcome once per minute, not every 3 s
+        key = (now.strftime("%H:%M"), strat, side, status, reasons[0] if reasons else "")
+        if key in self._logged_keys:
+            return
+        self._logged_keys.add(key)
+        direction = {"BUY": "bullish", "SELL": "bearish"}.get(side, side)
+        self.signals.appendleft({"time": now.strftime("%H:%M:%S" if fast else "%H:%M"), "symbol": sym,
+                                 "strategy": strat, "strategy_name": NAMES.get(strat, ""), "side": direction,
+                                 "status": status, "reasons": reasons, "why": why, "fast": fast, **(extra or {})})
+
+    def _broker_ok(self) -> bool:
+        ok = self.broker.healthy()
+        now = self.now()
+        if ok:
+            self._broker_bad_since = None
+        else:
+            self._broker_bad_since = self._broker_bad_since or now
+            if (now - self._broker_bad_since).total_seconds() > 60:
+                self.risk.halt("broker connectivity lost")
+        return ok
+
+    # =============================================================== orders
+    async def _call(self, fn, *a, **kw):
+        return await asyncio.to_thread(fn, *a, **kw)
+
+    async def _wait_final(self, oid: str, timeout: float) -> OrderUpdate:
+        """Wait for a final order state. Wakes instantly on a broker order-update push;
+        falls back to polling every 0.5 s in case a push is missed."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        ev = self._order_events.setdefault(str(oid), asyncio.Event())
+        try:
+            upd = await self._call(self.broker.order_status, oid)
+            while not upd.is_final and loop.time() < end:
+                ev.clear()
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=min(0.5, max(0.01, end - loop.time())))
+                except asyncio.TimeoutError:
+                    pass
+                upd = await self._call(self.broker.order_status, oid)
+            return upd
+        finally:
+            self._order_events.pop(str(oid), None)
+
+    async def _cancel_and_settle(self, oid: str) -> OrderUpdate:
+        try:
+            await self._call(self.broker.cancel_order, oid)
+        except BrokerError as e:
+            log.info("cancel %s: %s", oid, e)
+        return await self._wait_final(oid, 5)
+
+    def _px(self, symbol: str, side: Side, buffer_ticks: int) -> float:
+        t = self.hub.last_tick[symbol]
+        tick = self.s.tick_size
+        if side is Side.BUY:
+            p = (t.ask or t.ltp) + buffer_ticks * tick
+        else:
+            p = (t.bid or t.ltp) - buffer_ticks * tick
+        return round(max(tick, round(p / tick) * tick), 2)
+
+    async def _enter(self, plan: TradePlan, now: datetime) -> None:
+        sig, s = plan.signal, self.s
+        tick = s.tick_size
+        intent = f"{plan.opt_type}{int(plan.strike)}{sig.bar_time:%H%M}{sig.strategy}"
+        key = f"{now:%Y%m%d}:{intent}"
+        async with self.lock:
+            if self.store.intent_exists(key):
+                self.event("WARN", f"duplicate intent {key} suppressed")
+                return
+            try:
+                existing = [o for o in await self._call(self.broker.orders) if o.tag == intent]
+            except BrokerError as e:
+                self.event("WARN", f"cannot list orders before entry: {e}")
+                return
+            if existing:
+                self.event("CRIT", f"order with tag {intent} already at broker; entry suppressed")
+                self.risk.halt("unexpected existing order")
+                return
+            # re-validate against CURRENT prices – the market may have moved since the bar closed
+            price = self._px(plan.symbol, Side.BUY, s.marketable_limit_buffer_ticks)
+            price = min(price, round(plan.entry_est + s.marketable_limit_buffer_ticks * tick, 2))   # never chase
+            und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(s.index_symbol)
+            und_room = (und.ltp - plan.underlying_stop) * sig.side.sign if und else 0
+            worst = -net_pnl(price, plan.stop - 2 * s.slippage_ticks_per_side * tick, plan.qty, 0.0,
+                             s.brokerage_per_order)[0]
+            if und_room <= 0 or price - plan.stop < 2 * tick or worst > (s.max_loss_per_trade or 0) * 1.05:
+                self.event("INFO", f"{plan.symbol}: price moved before entry; skipped, no order sent")
+                return
+            self.risk.record_order_attempt(now)
+            self.phase = "ENTRY_PENDING"
+            req = dict(symbol=plan.symbol, side="BUY", qty=plan.qty, order_type="LIMIT", price=price, tag=intent,
+                       exchange="NFO")
+            self.store.audit(now, self.mode, key, "place", "", req)
+            try:
+                oid = await self._call(self.broker.place_order, **req)
+            except BrokerError as e:
+                self.store.audit(self.now(), self.mode, key, "error", "", {"error": str(e)})
+                self.event("WARN", f"entry order failed: {e}")
+                self.risk.on_entry_failed()
+                self.phase = "IDLE"
+                return
+            self.store.audit(self.now(), self.mode, key, "accepted", oid, {})
+            upd = await self._wait_final(oid, s.entry_fill_timeout_sec)
+            if not upd.is_final:
+                upd = await self._cancel_and_settle(oid)
+            self.store.audit(self.now(), self.mode, key, "final", oid, upd.__dict__)
+            if upd.filled_qty <= 0:
+                self.event("INFO", f"entry {plan.symbol} not filled ({upd.status} {upd.status_message}) – not counted")
+                self.risk.on_entry_failed()
+                self.phase = "IDLE"
+                return
+            if upd.filled_qty < plan.qty:
+                self.event("WARN", f"partial fill {upd.filled_qty}/{plan.qty} {plan.symbol}; remainder cancelled")
+            self.risk.on_entry_filled()
+            qty, entry = upd.filled_qty, round(upd.avg_price, 2)
+            slip = s.slippage_ticks_per_side * tick
+            stop = round(entry - (plan.entry_est - plan.stop), 2)        # keep planned premium distance
+            target = compute_target(entry, stop, qty, plan.lot_size, s)
+            be = breakeven_price(entry, qty, s)
+            self.pos = PositionState(symbol=plan.symbol, strategy=sig.strategy, side=Side.BUY, qty=qty,
+                                     entry_price=entry, entry_time=self.now(), stop=stop, target=target, ltp=entry,
+                                     extra={"intent": key, "tag": intent, "direction": sig.side.value,
+                                            "opt_type": plan.opt_type, "strike": plan.strike,
+                                            "expiry": plan.expiry.isoformat() if plan.expiry else "",
+                                            "lots": max(1, qty // max(1, plan.lot_size)),
+                                            "underlying_stop": plan.underlying_stop, "why": sig.reason,
+                                            "initial_stop": stop, "peak": entry, "be_price": be, "last_stop_move": 0.0})
+            self.event("INFO", f"BOUGHT {qty} {plan.symbol} @ {entry} stop {stop} target {target} "
+                               f"[{sig.strategy}: {sig.reason}]")
+            buf = s.stop_limit_buffer_ticks * tick
+            sl_req = dict(symbol=plan.symbol, side="SELL", qty=qty, order_type="SL", trigger_price=stop,
+                          price=round(max(tick, stop - buf), 2), tag=(intent[:18] + "SL"), exchange="NFO")
+            self.store.audit(self.now(), self.mode, key, "place_sl", "", sl_req)
+            try:
+                self.pos.stop_order_id = await self._call(self.broker.place_order, **sl_req)
+                self.store.audit(self.now(), self.mode, key, "sl_accepted", self.pos.stop_order_id, {})
+            except BrokerError as e:
+                self.event("CRIT", f"protective stop FAILED ({e}); closing position immediately")
+                self.phase = "OPEN"
+                await self._exit_locked("sl_failed")
+                return
+            self.phase = "OPEN"
+
+    # =============================================================== monitoring
+    async def _monitor(self, now: datetime) -> None:
+        p = self.pos
+        if p is None:
+            return
+        if self.phase == "EXIT_FAILED":
+            if (now - p.extra.get("last_exit_try", now - timedelta(seconds=99))).total_seconds() > 10:
+                async with self.lock:
+                    await self._exit_locked(p.extra.get("exit_reason", "retry"))
+            return
+        loop = asyncio.get_running_loop()
+        if p.stop_order_id and loop.time() - self._last_sl_check > 1.0:
+            self._last_sl_check = loop.time()
+            try:
+                sl = await self._call(self.broker.order_status, p.stop_order_id)
+            except BrokerError as e:
+                self.event("WARN", f"SL status check failed: {e}")
+                sl = None
+            if sl and sl.status == "COMPLETE":
+                async with self.lock:
+                    await self._finalize(sl.avg_price, self._stop_reason(p))
+                return
+            if sl and sl.status in ("REJECTED", "CANCELLED"):
+                self.event("CRIT", f"protective stop {sl.status}: {sl.status_message}; exiting")
+                async with self.lock:
+                    p.stop_order_id = None
+                    await self._exit_locked("sl_missing")
+                return
+        reason = ""
+        if self.risk.must_square_off(now):
+            reason = "square_off"
+        elif p.ltp >= p.target:
+            reason = "target"
+        elif (now - p.entry_time).total_seconds() >= self.s.max_hold_minutes * 60:
+            reason = "time_stop"
+        else:
+            und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(self.s.index_symbol)
+            d = Side(p.extra["direction"])
+            if und and (und.ltp - p.extra["underlying_stop"]) * d.sign <= 0:
+                reason = "stop"   # the NIFTY level that invalidates the idea was broken
+        if reason:
+            async with self.lock:
+                await self._exit_locked(reason)
+            return
+        if p.stop - p.ltp > 2 * self.s.stop_limit_buffer_ticks * self.s.tick_size:
+            self._breach_since = self._breach_since or now
+            if (now - self._breach_since).total_seconds() > 3:
+                self.event("WARN", "premium below stop but SL not filled; forcing exit")
+                async with self.lock:
+                    await self._exit_locked(self._stop_reason(p))
+            return
+        self._breach_since = None
+        await self._update_trailing(p, loop.time())
+
+    @staticmethod
+    def _stop_reason(p: PositionState) -> str:
+        """'trail' when the stop had been moved up (breakeven / trailing), else a normal 'stop'."""
+        return "trail" if p.stop > p.extra.get("initial_stop", p.stop) + 1e-9 else "stop"
+
+    async def _update_trailing(self, p: PositionState, loop_t: float) -> None:
+        """Move the broker stop up as the premium makes new highs (breakeven at +1R, then trail)."""
+        s = self.s
+        if not s.trail_enabled or not p.stop_order_id:
+            return
+        p.extra["peak"] = max(p.extra.get("peak", p.entry_price), p.ltp)
+        new = trail_stop(p.entry_price, p.extra["initial_stop"], p.stop, p.extra["peak"], p.extra["be_price"], s)
+        tick = s.tick_size
+        if new < p.stop + 2 * tick or new > p.ltp - 2 * tick:
+            return                                   # not worth a modification / too close to market
+        if loop_t - p.extra.get("last_stop_move", 0.0) < s.min_stop_update_sec:
+            return
+        p.extra["last_stop_move"] = loop_t
+        limit = round(max(tick, new - s.stop_limit_buffer_ticks * tick), 2)
+        try:
+            await self._call(self.broker.modify_order, p.stop_order_id, trigger_price=new, price=limit)
+        except BrokerError as e:
+            self.event("WARN", f"could not move stop to {new}: {e}")
+            return
+        self.store.audit(self.now(), self.mode, p.extra["intent"], "move_stop", p.stop_order_id,
+                         {"from": p.stop, "to": new, "peak": p.extra["peak"]})
+        label = "breakeven" if new <= p.extra["be_price"] + 1e-9 else "trailing"
+        self.event("INFO", f"{label} stop {p.symbol}: {p.stop} -> {new} (best {p.extra['peak']})")
+        p.stop = new
+
+    async def _exit_locked(self, reason: str) -> None:
+        """Sell the option we hold. Caller must hold self.lock."""
+        p = self.pos
+        if p is None:
+            return
+        self.phase = "EXITING"
+        p.extra["exit_reason"] = reason
+        p.extra["last_exit_try"] = self.now()
+        fills: list[tuple[int, float]] = list(p.extra.get("fills", []))
+        if p.stop_order_id:
+            sl = await self._cancel_and_settle(p.stop_order_id)
+            if sl.status == "COMPLETE":
+                p.stop_order_id = None
+                await self._finalize(sl.avg_price, self._stop_reason(p))
+                return
+            if not sl.is_final:
+                self.event("CRIT", "could not cancel SL order; will retry")
+                self.phase = "EXIT_FAILED"
+                return
+            if sl.filled_qty:
+                fills.append((sl.filled_qty, sl.avg_price))
+            p.stop_order_id = None
+        remaining = p.qty - sum(q for q, _ in fills)
+        for attempt in range(5):
+            if remaining <= 0 or p.symbol not in self.hub.last_tick:
+                break
+            price = self._px(p.symbol, Side.SELL, self.s.marketable_limit_buffer_ticks * (attempt + 1))
+            req = dict(symbol=p.symbol, side="SELL", qty=remaining, order_type="LIMIT", price=price,
+                       tag=(p.extra["tag"][:17] + f"X{attempt}"), exchange="NFO")
+            self.store.audit(self.now(), self.mode, p.extra["intent"], "place_exit", "", req)
+            try:
+                oid = await self._call(self.broker.place_order, **req)
+            except BrokerError as e:
+                self.event("CRIT", f"exit order failed ({e}), attempt {attempt + 1}")
+                await asyncio.sleep(1)
+                continue
+            upd = await self._wait_final(oid, self.s.exit_fill_timeout_sec)
+            if not upd.is_final:
+                upd = await self._cancel_and_settle(oid)
+            self.store.audit(self.now(), self.mode, p.extra["intent"], "exit_final", oid, upd.__dict__)
+            if upd.filled_qty:
+                fills.append((upd.filled_qty, upd.avg_price))
+                remaining -= upd.filled_qty
+        p.extra["fills"] = fills
+        if remaining > 0:
+            self.phase = "EXIT_FAILED"
+            self.risk.halt("exit not confirmed")
+            self.event("CRIT", f"EXIT NOT CONFIRMED: {remaining} {p.symbol} still open – retrying; check Kite now")
+            return
+        avg = sum(q * px for q, px in fills) / sum(q for q, _ in fills)
+        await self._finalize(round(avg, 2), reason)
+
+    async def _finalize(self, exit_px: float, reason: str) -> None:
+        p = self.pos
+        now = self.now()
+        net, ch = net_pnl(p.entry_price, exit_px, p.qty, 0.0, self.s.brokerage_per_order)
+        rec = TradeRecord(p.symbol, p.strategy, p.extra.get("opt_type", ""), p.qty, p.entry_time, p.entry_price, now,
+                          exit_px, reason, round((exit_px - p.entry_price) * p.qty, 2), round(ch.total, 2),
+                          round(net, 2), p.stop, p.target, self.mode)
+        self.store.add_trade(rec)
+        self.risk.on_trade_closed(now, net, "NIFTY", p.extra.get("direction", "BUY"), reason)
+        self.event("INFO", f"SOLD {p.symbol} @ {exit_px} ({reason}) net ₹{net:.2f} after ₹{ch.total:.2f} charges")
+        self.pos = None
+        self.phase = "IDLE"
+        self._refresh_perf()
+        try:
+            if (await self._call(self.broker.net_positions)).get(rec.symbol, 0) != 0:
+                self.event("CRIT", f"broker still shows {rec.symbol} position after exit")
+                self.risk.halt("position mismatch after exit")
+        except BrokerError as e:
+            self.event("WARN", f"post-exit position check failed: {e}")
+
+    # =============================================================== reconciliation
+    async def _reconcile_loop(self) -> None:
+        while True:
+            await asyncio.sleep(10)
+            if self.phase not in ("IDLE", "OPEN"):
+                continue
+            try:
+                broker_pos = await self._call(self.broker.net_positions)
+            except BrokerError as e:
+                self.event("WARN", f"reconcile failed: {e}")
+                continue
+            expected = {self.pos.symbol: self.pos.qty} if self.pos else {}
+            if broker_pos != expected and self.phase in ("IDLE", "OPEN"):
+                self.event("CRIT", f"POSITION MISMATCH broker={broker_pos} engine={expected}; new entries halted")
+                self.risk.halt("position mismatch")
+
+    # =============================================================== controls
+    def start_trading(self) -> None:
+        self.running = True
+        self.risk.st.manual_pause = False
+        self.event("INFO", f"automated trading STARTED ({self.mode})")
+
+    def pause(self) -> None:
+        self.risk.st.manual_pause = True
+        self.event("INFO", "paused – no new entries; open position still managed")
+
+    def resume(self) -> None:
+        self.risk.st.manual_pause = False
+        self.event("INFO", "resumed")
+
+    async def square_off_all(self, reason: str = "manual") -> dict:
+        async with self.lock:
+            if self.pos:
+                await self._exit_locked(reason)
+        try:
+            others = await self._call(self.broker.net_positions)
+        except BrokerError as e:
+            return {"ok": False, "error": str(e)}
+        for sym, q in others.items():
+            if self.pos and sym == self.pos.symbol:
+                continue
+            if q < 0:
+                self.event("CRIT", f"SHORT position {sym} {q} found – not opened by this system; close it in Kite")
+                continue
+            if sym not in self.hub.last_tick:
+                self.feed.ensure_options([sym])
+                self.event("CRIT", f"no quote yet for unknown position {sym}; close it in Kite or retry")
+                continue
+            try:
+                oid = await self._call(self.broker.place_order, symbol=sym, side="SELL", qty=q, order_type="LIMIT",
+                                       price=self._px(sym, Side.SELL, 5), tag="SQOFF", exchange="NFO")
+                upd = await self._wait_final(oid, 5)
+                self.event("WARN" if upd.status == "COMPLETE" else "CRIT", f"square-off {sym}: {upd.status}")
+            except BrokerError as e:
+                self.event("CRIT", f"square-off {sym} failed: {e}")
+        remaining = await self._call(self.broker.net_positions)
+        return {"ok": not remaining, "remaining": remaining}
+
+    async def emergency_stop(self) -> dict:
+        self.running = False
+        self.risk.halt("emergency stop")
+        self.event("CRIT", "EMERGENCY STOP pressed")
+        return await self.square_off_all("emergency")
+
+    # =============================================================== reporting
+    def _refresh_perf(self) -> None:
+        trades = self.store.trades(mode=self.mode, limit=5000)
+        self._perf_cache = compute_metrics(trades) if trades else {"trades": 0}
+
+    def market_status(self, now: datetime) -> str:
+        if now.weekday() >= 5:
+            return "closed"
+        t = now.time()
+        if t < time(9, 0):
+            return "pre-open soon"
+        if t < time(9, 15):
+            return "pre-open"
+        return "open" if t <= time(15, 30) else "closed"
+
+    def _index_snapshot(self) -> dict:
+        out = {}
+        for sym in self.s.display_indices:
+            df = self.hub.frame(sym)
+            t = self.hub.last_tick.get(sym)
+            if df.empty and not t:
+                continue
+            ltp = t.ltp if t else float(df["close"].iloc[-1])
+            days = sorted(set(df.index.date))
+            prev_close = float(df[df.index.date == days[-2]]["close"].iloc[-1]) if len(days) >= 2 else ltp
+            out[sym] = {"ltp": round(ltp, 2), "change": round(ltp - prev_close, 2),
+                        "change_pct": round((ltp / prev_close - 1) * 100, 2),
+                        "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()]}
+        return out
+
+    def state(self) -> dict:
+        now = self.now()
+        self.risk.new_day(now.date())
+        p = self.pos
+        pos = None
+        if p:
+            df = self.hub.frame(p.symbol)
+            und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(self.s.index_symbol)
+            held = (now - p.entry_time).total_seconds()
+            pos = {"symbol": p.symbol, "strategy": p.strategy, "strategy_name": NAMES.get(p.strategy, ""),
+                   "opt_type": p.extra.get("opt_type"), "strike": p.extra.get("strike"),
+                   "expiry": p.extra.get("expiry"), "lots": p.extra.get("lots"), "qty": p.qty,
+                   "entry_price": p.entry_price, "ltp": p.ltp, "stop": p.stop, "target": p.target,
+                   "unrealized_net": p.unrealized,
+                   "est_charges": round(net_pnl(p.entry_price, p.ltp or p.entry_price, p.qty, 0.0,
+                                                self.s.brokerage_per_order)[1].total, 2),
+                   "underlying_ltp": und.ltp if und else None, "underlying_stop": p.extra.get("underlying_stop"),
+                   "why": p.extra.get("why", ""), "entry_time": p.entry_time.strftime("%H:%M:%S"),
+                   "time_left_sec": max(0, int(self.s.max_hold_minutes * 60 - held)),
+                   "initial_stop": p.extra.get("initial_stop"), "peak": p.extra.get("peak"),
+                   "be_price": p.extra.get("be_price"),
+                   "stop_state": ("trailing" if p.stop > (p.extra.get("be_price") or 1e18) + 1e-9 else
+                                  "breakeven" if p.stop >= (p.extra.get("be_price") or 1e18) - 1e-9 else "initial"),
+                   "stop_order_id": p.stop_order_id,
+                   "candles": [{"time": int(ts.timestamp()), "open": r.open, "high": r.high, "low": r.low, "close": r.close}
+                               for ts, r in zip(df.index[-60:], df.iloc[-60:].itertuples())]}
+        exp = self._expiry(now.date())
+        today = self.store.trades(day=now.date().isoformat(), mode=self.mode)
+        return {
+            "clock": now.isoformat(), "mode": self.mode, "running": self.running, "phase": self.phase,
+            "simulated_data": bool(self.feed.is_simulated), "market_status": self.market_status(now),
+            "broker": {"name": self.broker.name, "connected": self.broker.healthy()},
+            "feed_connected": bool(getattr(self.feed, "connected", True)),
+            "indices": self._index_snapshot(), "position": pos, "risk": self.risk.snapshot(now),
+            "market": {**self.regime, "expiry": exp.isoformat() if exp else None,
+                       "expiry_today": bool(exp and exp == now.date()), "vix_block": self._vix_block(),
+                       "event_block": event_block(now, self.events)},
+            "limits": {"max_trades": self.s.max_trades_per_day, "max_daily_loss": self.s.max_daily_loss,
+                       "daily_profit_limit": self.s.daily_profit_limit, "max_loss_per_trade": self.s.max_loss_per_trade,
+                       "max_position_value": self.s.max_position_value, "max_lots": self.s.max_lots,
+                       "target_mode": self.s.target_mode.value, "target_amount": self.s.target_amount,
+                       "target_rr": self.s.target_rr,
+                       "square_off": self.s.square_off.strftime("%H:%M"), "max_hold_minutes": self.s.max_hold_minutes,
+                       "fast_mode": self.s.fast_mode, "trail_enabled": self.s.trail_enabled,
+                       "let_winners_run": self.s.let_winners_run,
+                       "expiry_day_mode": self.s.expiry_day_mode},
+            "signals": list(self.signals)[:20], "trades_today": [t.as_dict() for t in today],
+            "day_net": round(sum(t.net_pnl for t in today), 2), "day_charges": round(sum(t.charges for t in today), 2),
+            "performance": self._perf_cache, "note": self.note,
+            "live_problems": self.s.live_readiness_problems(),
+        }

@@ -1,0 +1,36 @@
+# Run on a machine with a STATIC IP whitelisted in your Kite developer console.
+#   With a domain (HTTPS via Caddy):   docker compose --profile https up -d --build
+#   Without a domain (e.g. Tailscale): set APP_BIND=<tailscale-ip> in .env, then
+#                                      docker compose up -d --build   -> http://<tailscale-ip>:8000
+services:
+  app:
+    build: .
+    env_file: .env
+    restart: unless-stopped          # automatic recovery after a crash / reboot
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${APP_BIND:-127.0.0.1}:8000:8000"   # never 0.0.0.0 on a public server
+
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [app]
+
+  # Optional: uncomment and set DATABASE_URL=postgresql+psycopg://scalper:...@db/scalper
+  # db:
+  #   image: postgres:17
+  #   restart: unless-stopped
+  #   environment: { POSTGRES_USER: scalper, POSTGRES_PASSWORD: change-me, POSTGRES_DB: scalper }
+  #   volumes: [pgdata:/var/lib/postgresql/data]
+
+volumes:
+  caddy_data:
+  # pgdata:

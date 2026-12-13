@@ -1,0 +1,346 @@
+"""FastAPI application: REST + WebSocket API and the static mobile dashboard."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .backtest_job import FILES, HISTORY_DIR, REPORT_PATH, TRADES_PATH, BacktestJob
+from .broker.paper import PaperBroker
+from .config import Settings
+from .engine import LIVE_CONFIRM_PHRASE, Engine
+from .marketdata import IST, KiteFeed, SimulatedFeed
+from .security import Sessions, Vault, hash_password, verify_password
+from .store import Store
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
+                    format='{"t":"%(asctime)s","lvl":"%(levelname)s","src":"%(name)s","msg":"%(message)s"}')
+log = logging.getLogger("api")
+
+COOKIE = "scalper_session"
+
+
+class App:
+    """Holds the long-lived objects so the engine can be rebuilt (e.g. after Kite login)."""
+
+    def __init__(self):
+        self.s = Settings.from_env()
+        self.store = Store(self.s.database_url)
+        self.session_days = int(os.getenv("SESSION_DAYS", "30"))
+        self.sessions = Sessions(self.store, self.session_days * 86400)
+        self.vault = Vault(os.getenv("MASTER_KEY"))
+        self.pw_hash = os.getenv("DASHBOARD_PASSWORD_HASH", "")
+        simple = os.getenv("DASHBOARD_PASSWORD", "")
+        if simple and not self.pw_hash:
+            self.pw_hash = hash_password(simple)
+            if len(simple) < 6:
+                log.warning("DASHBOARD_PASSWORD is a short PIN – only expose the dashboard on home Wi-Fi or Tailscale")
+        self.api_key = os.getenv("KITE_API_KEY", "")
+        self.api_secret = os.getenv("KITE_API_SECRET", "")
+        self.engine: Optional[Engine] = None
+        self.backtest = BacktestJob(self.s)
+        self.kite = None
+
+    # ---------------------------------------------------------------- kite
+    def _kite_client(self):
+        from kiteconnect import KiteConnect
+        return KiteConnect(api_key=self.api_key)
+
+    def kite_token(self) -> Optional[str]:
+        raw = self.store.get("kite_access_token")
+        day = self.store.get("kite_token_day")
+        if not raw or day != datetime.now(IST).date().isoformat():
+            return None  # Kite tokens expire daily; force a fresh login each morning
+        try:
+            return self.vault.decrypt(raw)
+        except Exception:
+            return None
+
+    def build_engine(self, live: bool = False) -> Engine:
+        s = self.s
+        tok = self.kite_token() if s.data_source == "kite" else None
+        if s.data_source == "kite" and tok:
+            kite = self._kite_client()
+            kite.set_access_token(tok)
+            self.kite = kite
+            feed = KiteFeed(kite, self.api_key, tok, s.index_symbol, s.vix_symbol, s.underlying)
+        else:
+            if s.data_source == "kite":
+                log.warning("DATA_SOURCE=kite but no valid access token today; using SIMULATED data until you log in")
+            feed = SimulatedFeed(s.index_symbol, s.vix_symbol, sec_per_min=float(os.getenv("SIM_SECONDS_PER_MINUTE", "2")),
+                                 seed=int(os.getenv("SIM_SEED", "42")), lot_size=s.lot_size, step=s.strike_step)
+        if live:
+            from .broker.kite_broker import KiteBroker
+            broker = KiteBroker(self.kite, "NFO", s.algo_id)
+        else:
+            broker = PaperBroker(cash=float(os.getenv("PAPER_CAPITAL", "50000")),
+                                 slippage=s.slippage_ticks_per_side * s.tick_size)
+        return Engine(s, self.store, feed, broker)
+
+    async def restart_engine(self, live: bool = False) -> None:
+        if self.engine:
+            await self.engine.stop()
+        self.engine = self.build_engine(live)
+        await self.engine.start()
+
+
+A = App()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not A.pw_hash:
+        log.error("set DASHBOARD_PASSWORD (simple PIN) or DASHBOARD_PASSWORD_HASH – the dashboard refuses all logins")
+    await A.restart_engine(live=False)  # ALWAYS boot in paper mode
+    yield
+    if A.backtest.running:
+        A.backtest.cancel()
+    if A.engine:
+        await A.engine.stop()
+
+
+app = FastAPI(title="Kite Scalper", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+# ---------------------------------------------------------------- auth helpers
+def _secure_cookie() -> bool:
+    return os.getenv("COOKIE_SECURE", "true").lower() == "true"
+
+
+def require_session(request: Request) -> str:
+    tok = request.cookies.get(COOKIE)
+    if not A.sessions.valid(tok):
+        raise HTTPException(401, "login required")
+    # CSRF defence: SameSite=Lax cookie + custom header that cross-site forms cannot set
+    if request.method != "GET" and request.headers.get("x-requested-with") != "scalper":
+        raise HTTPException(403, "bad request origin")
+    return tok
+
+
+class LoginBody(BaseModel):
+    password: str
+
+
+@app.post("/api/auth/login")
+async def login(body: LoginBody, request: Request, response: Response):
+    ip = request.client.host if request.client else "?"
+    if A.sessions.too_many_failures(ip):
+        raise HTTPException(429, "too many attempts, wait 15 minutes")
+    if not A.pw_hash or not verify_password(body.password, A.pw_hash):
+        A.sessions.record_failure(ip)
+        await asyncio.sleep(1)
+        raise HTTPException(401, "wrong password")
+    tok = A.sessions.create()
+    response.set_cookie(COOKIE, tok, httponly=True, secure=_secure_cookie(), samesite="lax",
+                        max_age=A.session_days * 86400)
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+async def logout(response: Response, tok: str = Depends(require_session)):
+    A.sessions.revoke(tok)
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def me(request: Request):
+    return {"authenticated": A.sessions.valid(request.cookies.get(COOKIE))}
+
+
+# ---------------------------------------------------------------- state
+@app.get("/api/health")
+async def health():
+    e = A.engine
+    return {"ok": e is not None, "phase": e.phase if e else None, "mode": e.mode if e else None}
+
+
+@app.get("/api/state")
+async def state(_: str = Depends(require_session)):
+    return A.engine.state()
+
+
+@app.get("/api/trades")
+async def trades(mode: Optional[str] = None, _: str = Depends(require_session)):
+    return [t.as_dict() for t in A.store.trades(mode=mode or A.engine.mode, limit=500)]
+
+
+@app.get("/api/events")
+async def events(_: str = Depends(require_session)):
+    return A.store.recent_events(100)
+
+
+# ---------------------------------------------------------------- in-app backtest
+class BacktestBody(BaseModel):
+    source: str = "kite"            # kite (download fresh history) | saved (last download) | simulated
+    days: int = 365
+    target_rr: Optional[float] = None
+    regime_filter: Optional[bool] = None
+    strategies: Optional[list[str]] = None
+
+
+def _kite_for_backtest():
+    tok = A.kite_token()
+    if not tok or not A.api_key:
+        return None
+    k = A._kite_client()
+    k.set_access_token(tok)
+    return k
+
+
+@app.post("/api/backtest/run")
+async def backtest_run(body: BacktestBody, _: str = Depends(require_session)):
+    if body.source not in ("kite", "saved", "simulated"):
+        raise HTTPException(400, "source must be kite, saved or simulated")
+    if not (20 <= body.days <= 1100):
+        raise HTTPException(400, "days must be between 20 and 1100")
+    if body.target_rr is not None and not (0.5 <= body.target_rr <= 5):
+        raise HTTPException(400, "target_rr must be between 0.5 and 5")
+    params = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        A.backtest.start(params, _kite_for_backtest)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/backtest/status")
+async def backtest_status(_: str = Depends(require_session)):
+    st = dict(A.backtest.state)
+    st["kite_ready"] = _kite_for_backtest() is not None
+    st["has_saved_data"] = (HISTORY_DIR / FILES["index"]).exists()
+    return st
+
+
+@app.post("/api/backtest/cancel")
+async def backtest_cancel(_: str = Depends(require_session)):
+    A.backtest.cancel()
+    return {"ok": True}
+
+
+@app.get("/api/backtest/latest")
+async def backtest_latest(_: str = Depends(require_session)):
+    if not REPORT_PATH.exists():
+        return {"available": False}
+    return {"available": True, **json.loads(REPORT_PATH.read_text())}
+
+
+@app.get("/api/backtest/trades.csv")
+async def backtest_trades(_: str = Depends(require_session)):
+    if not TRADES_PATH.exists():
+        raise HTTPException(404, "no backtest yet")
+    return Response(TRADES_PATH.read_text(), media_type="text/csv",
+                    headers={"content-disposition": "attachment; filename=backtest_trades.csv"})
+
+
+@app.websocket("/ws")
+async def ws(websocket: WebSocket):
+    if not A.sessions.valid(websocket.cookies.get(COOKIE)):
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_text(json.dumps(A.engine.state(), default=str))
+            await asyncio.sleep(1)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+# ---------------------------------------------------------------- controls
+@app.post("/api/control/{action}")
+async def control(action: str, _: str = Depends(require_session)):
+    e = A.engine
+    if action == "start":
+        e.start_trading()
+    elif action == "pause":
+        e.pause()
+    elif action == "resume":
+        e.resume()
+    elif action == "square_off":
+        return await e.square_off_all("manual")
+    elif action == "emergency_stop":
+        return await e.emergency_stop()
+    else:
+        raise HTTPException(404, "unknown action")
+    return {"ok": True}
+
+
+class ModeBody(BaseModel):
+    mode: str
+    password: Optional[str] = None
+    confirm: Optional[str] = None
+
+
+@app.post("/api/mode")
+async def set_mode(body: ModeBody, _: str = Depends(require_session)):
+    e = A.engine
+    if e.pos is not None or e.phase != "IDLE":
+        raise HTTPException(409, "close the open position first")
+    if body.mode == "paper":
+        await A.restart_engine(live=False)
+        return {"ok": True, "mode": "paper"}
+    if body.mode != "live":
+        raise HTTPException(400, "mode must be paper or live")
+    problems = A.s.live_readiness_problems()
+    if A.kite_token() is None:
+        problems.append("Kite is not logged in today")
+    if problems:
+        raise HTTPException(412, {"problems": problems})
+    if not body.password or not verify_password(body.password, A.pw_hash):
+        raise HTTPException(401, "password required to enable live trading")
+    if body.confirm != LIVE_CONFIRM_PHRASE:
+        raise HTTPException(400, f'type exactly: "{LIVE_CONFIRM_PHRASE}"')
+    await A.restart_engine(live=True)
+    A.engine.event("CRIT", "LIVE TRADING ENABLED by dashboard user (auto-trading still stopped until Start)")
+    return {"ok": True, "mode": "live"}
+
+
+# ---------------------------------------------------------------- Kite login
+@app.get("/api/kite/login")
+async def kite_login(_: str = Depends(require_session)):
+    if not A.api_key:
+        raise HTTPException(412, "KITE_API_KEY not configured")
+    return {"url": A._kite_client().login_url()}
+
+
+@app.get("/api/kite/callback")
+async def kite_callback(request: Request, request_token: str = "", status: str = ""):
+    # Kite redirects the browser here; the dashboard session cookie must be present.
+    if not A.sessions.valid(request.cookies.get(COOKIE)):
+        raise HTTPException(401, "log in to the dashboard first, then connect Kite")
+    if status != "success" or not request_token:
+        raise HTTPException(400, "Kite login failed")
+    kite = A._kite_client()
+    try:
+        data = await asyncio.to_thread(kite.generate_session, request_token, api_secret=A.api_secret)
+    except Exception as e:
+        raise HTTPException(400, f"session exchange failed: {e}")
+    A.store.put("kite_access_token", A.vault.encrypt(data["access_token"]))
+    A.store.put("kite_token_day", datetime.now(IST).date().isoformat())
+    if A.engine.phase == "IDLE" and A.engine.pos is None:
+        await A.restart_engine(live=False)
+    return RedirectResponse("/?kite=connected")
+
+
+# ---------------------------------------------------------------- dashboard (static Next.js export)
+STATIC = Path(os.getenv("STATIC_DIR", Path(__file__).resolve().parent.parent / "static"))
+if STATIC.exists():
+    app.mount("/_next", StaticFiles(directory=STATIC / "_next"), name="next")
+
+    @app.get("/{path:path}")
+    async def spa(path: str):
+        f = (STATIC / path).resolve()
+        if path and f.is_file() and STATIC.resolve() in f.parents:
+            return FileResponse(f)
+        return FileResponse(STATIC / "index.html")

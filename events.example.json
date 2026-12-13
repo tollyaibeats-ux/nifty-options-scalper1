@@ -1,0 +1,5 @@
+[
+  {"date": "2026-12-05", "start": "09:15", "end": "11:30", "name": "RBI monetary policy"},
+  {"date": "2026-12-10", "start": "09:15", "end": "09:45", "name": "US Fed decision (overnight) – skip the open"},
+  {"date": "2026-12-12", "start": "09:15", "end": "15:30", "name": "Example: full-day block"}
+]
