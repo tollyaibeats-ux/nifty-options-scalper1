@@ -110,6 +110,12 @@ export function BacktestTab() {
   const [days, setDays] = useState<number>(365);
   const [rr, setRr] = useState<number>(0);   // 0 = use the server's own target settings
   const [regime, setRegime] = useState<"on" | "off">("on");
+  const [strats, setStrats] = useState<"active" | "pa" | "all">("active");
+  const STRAT_SETS: Record<string, string[] | undefined> = {
+    active: undefined,                       // the server's ENABLED_STRATEGIES
+    pa: ["K", "L"],                          // price action only
+    all: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "K", "L"],
+  };
   const [err, setErr] = useState("");
 
   const loadReport = useCallback(() => api<Report>("/api/backtest/latest").then(setRep).catch(() => {}), []);
@@ -131,7 +137,9 @@ export function BacktestTab() {
   const run = async () => {
     setErr("");
     try {
-      await api("/api/backtest/run", { source, days, ...(rr > 0 ? { target_rr: rr } : {}), regime_filter: regime === "on" });
+      const st = STRAT_SETS[strats];
+      await api("/api/backtest/run", { source, days, ...(rr > 0 ? { target_rr: rr } : {}), regime_filter: regime === "on",
+                                       ...(st ? { strategies: st } : {}) });
       await loadStatus();
     } catch (e) { setErr((e as Error).message); }
   };
@@ -160,6 +168,10 @@ export function BacktestTab() {
           <div>
             <div className="mb-2 text-xs text-mute">Profit target (after charges)</div>
             <Chips value={rr} set={setRr} options={[[0, "My settings"], [1, "1.0× risk"], [1.5, "1.5× risk"], [2, "2.0× risk"]]} />
+          </div>
+          <div>
+            <div className="mb-2 text-xs text-mute">Strategies</div>
+            <Chips value={strats} set={setStrats} options={[["active", "My active set"], ["pa", "Price action only (K, L)"], ["all", "All (A–L)"]]} />
           </div>
           <div>
             <div className="mb-2 text-xs text-mute">Market-type switching</div>
