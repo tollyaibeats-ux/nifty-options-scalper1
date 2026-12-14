@@ -289,6 +289,12 @@ def trail_stop(entry: float, initial_stop: float, current_stop: float, peak: flo
     """
     if not s.trail_enabled:
         return current_stop
+    if s.trail_start_points > 0:          # points mode (fixed-points setups)
+        new = current_stop
+        if peak - entry >= s.trail_start_points - 1e-9:
+            new = max(new, peak - s.trail_gap_points)
+        tick = s.tick_size
+        return round(math.floor(new / tick + 1e-9) * tick, 2)
     r = entry - initial_stop
     if r <= 0:
         return current_stop

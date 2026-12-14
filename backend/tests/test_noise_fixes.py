@@ -168,3 +168,12 @@ async def test_engine_close_based_stop_ignores_wick_and_uses_wide_broker_stop(tm
     await e._on_bar_close(e.now())
     await task
     assert e.pos is None and e.store.trades()[-1].exit_reason == "stop"
+
+
+def test_points_trail():
+    from app.filters import trail_stop
+    s = Settings(trail_start_points=15, trail_gap_points=10)
+    assert trail_stop(100, 90, 85, 114, 100.7, s) == 85        # not yet +15
+    assert trail_stop(100, 90, 85, 115, 100.7, s) == 105       # +15 -> stop at +5
+    assert trail_stop(100, 90, 110, 118, 100.7, s) == 110      # never lowers
+    assert trail_stop(100, 90, 85, 125, 100.7, s.model_copy(update={"trail_enabled": False})) == 85

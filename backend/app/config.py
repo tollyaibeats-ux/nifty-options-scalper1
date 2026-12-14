@@ -114,6 +114,8 @@ class Settings(BaseModel):
     breakeven_at_r: float = 1.0            # at +1R move the stop to breakeven (entry + charges)
     trail_start_r: float = 1.0             # from +1R ...
     trail_gap_r: float = 0.75              # ... keep the stop 0.75R below the best premium seen
+    trail_start_points: float = 0.0        # >0: points mode – once +this in profit, trail ...
+    trail_gap_points: float = 10.0         # ... this many premium points below the best price seen
     let_winners_run: bool = False          # true: no fixed target, the trailing stop decides the exit
     winner_cap_r: float = 4.0              # with let_winners_run, still take profit at +4R
     min_stop_update_sec: float = 2.0       # don't modify the broker stop more often than this
