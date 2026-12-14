@@ -441,3 +441,13 @@ def test_backtest_trailing_exits_are_labelled():
     for t in r.trades:
         if t.exit_reason == "trail":
             assert t.stop > 0
+
+
+def test_min_stop_widens_noise_stops_and_shrinks_size():
+    sig = _sig(stop=23998.0, atr=12.0)                 # 2-point stop, inside 1m noise
+    s = S(target_amount=6, min_reward_risk=0.1, max_lots=3, min_stop_atr=1.0)
+    plan, why = build_option_plan(sig, _q(), s, _ctx())
+    assert plan, why
+    assert plan.underlying_stop == pytest.approx(24000.0 - 12.0)   # widened to 1 ATR
+    tight, _ = build_option_plan(sig, _q(), S(target_amount=6, min_reward_risk=0.1, max_lots=3, min_stop_atr=0.0), _ctx())
+    assert tight.underlying_stop == 23998.0 and plan.entry_est - plan.stop > tight.entry_est - tight.stop

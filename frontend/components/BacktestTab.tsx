@@ -15,7 +15,7 @@ type StratRes = {
 type Report = {
   available: boolean; generated?: string; synthetic?: boolean;
   data?: { source: string; underlying: string; from: string; to: string; trading_days: number; iv: string };
-  settings?: { target_mode: string; target_rr: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
+  settings?: { target_mode: string; target_rr: number; target_amount?: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
   premium_model?: string;
   combined?: { metrics: Metrics; equity: Eq; rejections: Record<string, number> };
   strategies?: Record<string, StratRes>;
@@ -108,7 +108,7 @@ export function BacktestTab() {
   const [rep, setRep] = useState<Report | null>(null);
   const [source, setSource] = useState<"kite" | "saved" | "simulated">("kite");
   const [days, setDays] = useState<number>(365);
-  const [rr, setRr] = useState<number>(1.5);
+  const [rr, setRr] = useState<number>(0);   // 0 = use the server's own target settings
   const [regime, setRegime] = useState<"on" | "off">("on");
   const [err, setErr] = useState("");
 
@@ -131,7 +131,7 @@ export function BacktestTab() {
   const run = async () => {
     setErr("");
     try {
-      await api("/api/backtest/run", { source, days, target_rr: rr, regime_filter: regime === "on" });
+      await api("/api/backtest/run", { source, days, ...(rr > 0 ? { target_rr: rr } : {}), regime_filter: regime === "on" });
       await loadStatus();
     } catch (e) { setErr((e as Error).message); }
   };
@@ -158,8 +158,8 @@ export function BacktestTab() {
             <Chips value={days} set={setDays} options={[[90, "3 months"], [180, "6 months"], [365, "1 year"], [730, "2 years"]]} />
           </div>
           <div>
-            <div className="mb-2 text-xs text-mute">Profit target (× risk, after charges)</div>
-            <Chips value={rr} set={setRr} options={[[1, "1.0×"], [1.5, "1.5×"], [2, "2.0×"]]} />
+            <div className="mb-2 text-xs text-mute">Profit target (after charges)</div>
+            <Chips value={rr} set={setRr} options={[[0, "My settings"], [1, "1.0× risk"], [1.5, "1.5× risk"], [2, "2.0× risk"]]} />
           </div>
           <div>
             <div className="mb-2 text-xs text-mute">Market-type switching</div>
@@ -193,7 +193,8 @@ export function BacktestTab() {
             {rep.synthetic && <p className="mb-3 rounded-lg bg-warn/15 p-2 text-xs text-warn">Simulated prices – pipeline check only.</p>}
             <p className="mb-3 text-xs text-mute">
               {rep.data?.from} → {rep.data?.to} · {rep.data?.trading_days} trading days · {rep.data?.underlying} · IV {rep.data?.iv} ·
-              target {rep.settings?.target_rr}× risk · switching {rep.settings?.regime_filter ? "on" : "off"}
+              target {rep.settings?.target_mode === "risk_multiple" ? `${rep.settings?.target_rr}× risk`
+                : `${inr(rep.settings?.target_amount ?? 0, 0)}${rep.settings?.target_mode === "per_share" ? "/unit" : "/trade"}`} · switching {rep.settings?.regime_filter ? "on" : "off"}
             </p>
             <EquityChart data={c.equity} />
             <div className="mt-4"><MetricsGrid m={c.metrics} /></div>

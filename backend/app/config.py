@@ -71,6 +71,7 @@ class Settings(BaseModel):
     delta_est: float = 0.5                 # premium move per index point, used to map index stops/targets
     min_reward_risk: float = 1.0
     max_stop_atr: float = 2.5              # on the underlying
+    min_stop_atr: float = 1.0              # stop never closer than this many 1m ATRs (avoid noise stop-outs)
     max_target_atr: float = 3.0            # target must be reachable within this many underlying ATRs
     max_data_age_sec: float = 5.0
 

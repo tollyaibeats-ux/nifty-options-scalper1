@@ -178,7 +178,7 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
         nxt = rows[k + 1]
         if nxt.Index.date() != t.date():
             continue
-        if ((nxt.open - sig.stop) * sig.side.sign) <= 0:
+        if ((nxt.open - plan.underlying_stop) * sig.side.sign) <= 0:
             bump("gapped through stop")
             continue
         entry = round_tick(prem(nxt.open, nxt.Index, strike, typ, ivs[k + 1], expiry) + half + slip, tick)
@@ -187,7 +187,7 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
         target = compute_target(entry, stop, plan.qty, plan.lot_size, s)
         pos = dict(symbol=c.tradingsymbol, strategy=sig.strategy, dir=sig.side, typ=typ, strike=strike, expiry=expiry,
                    qty=plan.qty, entry=entry, entry_time=nxt.Index.to_pydatetime(), entry_ts=nxt.Index,
-                   entry_k=k + 1, stop=stop, target=target, und_stop=sig.stop, initial_stop=stop, peak=entry,
+                   entry_k=k + 1, stop=stop, target=target, und_stop=plan.underlying_stop, initial_stop=stop, peak=entry,
                    be=breakeven_price(entry, plan.qty, s))
         risk.on_entry_filled()
 

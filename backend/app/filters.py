@@ -187,6 +187,12 @@ def build_option_plan(sig: Signal, q: OptionQuote, s: Settings, m: PlanContext) 
     und_dist = (sig.ref_price - sig.stop) * sig.side.sign
     if und_dist <= 0:
         return None, ["invalid underlying stop"]
+    # a stop inside normal 1-minute noise gets hit by wiggles, not by the idea failing:
+    # widen it to MIN_STOP_ATR (sizing below then shrinks lots to keep the ₹ risk limit)
+    und_stop = sig.stop
+    if und_dist < s.min_stop_atr * sig.atr:
+        und_dist = s.min_stop_atr * sig.atr
+        und_stop = round(sig.ref_price - sig.side.sign * und_dist, 2)
     if und_dist > s.max_stop_atr * sig.atr:
         return None, [f"stop too wide ({und_dist:.1f} pts > {s.max_stop_atr}×ATR)"]
     prem_dist = max(s.delta_est * und_dist, 4 * tick)
@@ -227,7 +233,7 @@ def build_option_plan(sig: Signal, q: OptionQuote, s: Settings, m: PlanContext) 
         return None, reasons
     return TradePlan(signal=sig, qty=qty, entry_est=entry, stop=stop, target=target, est_charges=ch.total,
                      est_risk=risk, est_reward=reward, symbol=q.contract.tradingsymbol, lots=lots, lot_size=lot,
-                     underlying_stop=sig.stop, opt_type=q.contract.opt_type, strike=q.contract.strike,
+                     underlying_stop=und_stop, opt_type=q.contract.opt_type, strike=q.contract.strike,
                      expiry=q.contract.expiry), []
 
 
