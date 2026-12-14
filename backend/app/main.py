@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -278,6 +278,24 @@ async def control(action: str, _: str = Depends(require_session)):
     else:
         raise HTTPException(404, "unknown action")
     return {"ok": True}
+
+
+class ManualEntryBody(BaseModel):
+    strike: float
+    opt_type: str                       # CE | PE
+    lots: int = 1
+    stop_points: float                  # premium points below the fill price
+    expiry: Optional[date] = None       # default: nearest weekly expiry
+    nifty_stop: Optional[float] = None  # optional NIFTY level that invalidates the trade
+
+
+@app.post("/api/manual_entry")
+async def manual_entry(body: ManualEntryBody, _: str = Depends(require_session)):
+    res = await A.engine.manual_entry(body.strike, body.opt_type, body.lots, body.stop_points,
+                                      body.expiry, body.nifty_stop)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "manual entry rejected"))
+    return res
 
 
 class ModeBody(BaseModel):

@@ -13,7 +13,7 @@ export type Candle = { time: number; open: number; high: number; low: number; cl
 export type Position = {
   symbol: string; strategy: string; strategy_name: string; opt_type: "CE" | "PE"; strike: number; expiry: string;
   lots: number; qty: number; entry_price: number; ltp: number; stop: number; target: number; unrealized_net: number;
-  est_charges: number; underlying_ltp: number | null; underlying_stop: number; why: string; entry_time: string;
+  est_charges: number; underlying_ltp: number | null; underlying_stop: number | null; why: string; entry_time: string;
   time_left_sec: number; stop_order_id: string | null; candles: Candle[];
   initial_stop: number; peak: number; be_price: number; stop_state: "initial" | "breakeven" | "trailing";
 };

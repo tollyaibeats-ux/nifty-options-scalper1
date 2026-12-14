@@ -300,3 +300,55 @@ async def test_tick_recorder_writes_daily_gzip(tmp_path):
 def test_recorder_off_for_simulated_feed(tmp_path):
     e, feed, broker = make(tmp_path)
     assert e.recorder is None
+
+
+class _Chain:
+    def __init__(self, contracts):
+        self.c = contracts
+
+    def contract(self, expiry, strike, typ):
+        return next((o for o in self.c if o.expiry == expiry and o.strike == strike and o.opt_type == typ), None)
+
+    def nearest_expiry(self, d):
+        return min(o.expiry for o in self.c if o.expiry >= d)
+
+
+def _with_pe_chain(e):
+    from app.options import OptionContract
+    pe = OptionContract("NIFTY26D0824100PE", 7, date(2026, 12, 8), 24100.0, "PE", 65)
+    e.feed.chain = _Chain([pe])
+    return pe.tradingsymbol
+
+
+@pytest.mark.asyncio
+async def test_manual_entry_buys_chosen_contract_with_stop(tmp_path):
+    e, feed, broker = make(tmp_path)
+    e.running = False                          # manual entry works with auto-trading off
+    sym = _with_pe_chain(e)
+    tick(e, UNDERLYING, 24000.0)
+    tick(e, sym, 150.0)
+    task = asyncio.create_task(feed_ticks(e, sym, [150.0] * 5))
+    res = await e.manual_entry(24100, "pe", lots=1, stop_points=10)
+    await task
+    assert res["ok"], res
+    assert e.pos.symbol == sym and e.pos.qty == 65 and e.pos.strategy == "MANUAL"
+    assert e.pos.stop_order_id                 # protective SL placed at the broker
+    assert e.state()["position"]["underlying_stop"] is None
+    await e._monitor(e.now())                  # NIFTY placeholder level must never trigger an exit
+    assert e.pos is not None
+
+
+@pytest.mark.asyncio
+async def test_manual_entry_respects_risk_limits(tmp_path):
+    e, feed, broker = make(tmp_path)
+    sym = _with_pe_chain(e)
+    tick(e, UNDERLYING, 24000.0)
+    tick(e, sym, 150.0)
+    res = await e.manual_entry(24100, "PE", lots=1, stop_points=40)     # 40 × 65 > ₹1,500 max loss
+    assert not res["ok"] and "max loss" in res["error"]
+    res = await e.manual_entry(23000, "PE", lots=1, stop_points=10)
+    assert not res["ok"] and "not found" in res["error"]
+    e.pause()
+    res = await e.manual_entry(24100, "PE", lots=1, stop_points=10)
+    assert not res["ok"] and res["error"] == "paused"
+    assert e.pos is None

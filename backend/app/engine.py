@@ -34,8 +34,8 @@ from .filters import (OptionQuote, breakeven_price, compute_target, lock_stop, t
                       load_events, routed_scan)
 from .indicators import build_features
 from .marketdata import UNDERLYING, MarketHub
-from .models import OrderUpdate, PositionState, Side, TradePlan, TradeRecord
-from .options import option_type_for, pick_strike
+from .models import OrderUpdate, PositionState, Side, Signal, TradePlan, TradeRecord
+from .options import option_type_for, pick_strike, round_tick
 from .risk import RiskManager
 from .store import Store
 from .tick_recorder import TickRecorder
@@ -831,6 +831,95 @@ class Engine:
         self.risk.st.manual_pause = False
         self.event("INFO", "resumed")
 
+    async def manual_entry(self, strike: float, opt_type: str, lots: int, stop_points: float,
+                           expiry: Optional[date] = None, nifty_stop: Optional[float] = None) -> dict:
+        """BUY a chosen option contract now, then manage it exactly like an automated trade
+        (protective SL order, trailing/locks, time stop, square-off, daily limits).
+
+        It does NOT need auto-trading to be on, but it does respect every risk gate
+        (halt, pause, one position at a time, trade/attempt limits, entry window, max loss per trade).
+        """
+        s, now = self.s, self.now()
+        opt_type = opt_type.upper()
+        if opt_type not in ("CE", "PE"):
+            return {"ok": False, "error": "option type must be CE or PE"}
+        if lots < 1:
+            return {"ok": False, "error": "lots must be at least 1"}
+        if lots > s.max_lots:
+            return {"ok": False, "error": f"{lots} lots > MAX_LOTS {s.max_lots}"}
+        if stop_points <= 0:
+            return {"ok": False, "error": "stop (premium points) must be > 0"}
+        if self.phase != "IDLE" or self.pos is not None:
+            return {"ok": False, "error": "another trade is open or in progress"}
+        ok, why = self.risk.can_enter(now, "NIFTY", "BUY" if opt_type == "CE" else "SELL")
+        if not ok:
+            return {"ok": False, "error": why}
+        if not getattr(self.feed, "connected", True):
+            return {"ok": False, "error": "market data disconnected"}
+        expiry = expiry or self._expiry(now.date())
+        c = self.chain.contract(expiry, float(strike), opt_type) if (self.chain and expiry) else None
+        if c is None:
+            return {"ok": False, "error": f"contract {int(strike)} {opt_type} expiry {expiry} not found"}
+        self.feed.ensure_options([c.tradingsymbol])
+        for _ in range(50):                       # a newly subscribed contract needs a moment for its first tick
+            if c.tradingsymbol in self.hub.last_tick:
+                break
+            await asyncio.sleep(0.1)
+        qt = self.hub.last_tick.get(c.tradingsymbol)
+        if qt is None:
+            return {"ok": False, "error": f"no quote yet for {c.tradingsymbol}; try again in a few seconds"}
+        if self.hub.data_age(c.tradingsymbol) > s.max_data_age_sec:
+            return {"ok": False, "error": "option quote is stale"}
+
+        tick = c.tick_size or s.tick_size
+        lot = c.lot_size or s.lot_size
+        slip = s.slippage_ticks_per_side * tick
+        entry = round_tick((qt.ask + slip) if qt.ask else (qt.ltp + s.assumed_spread / 2 + slip), tick)
+        if stop_points >= entry - tick:
+            return {"ok": False, "error": f"stop {stop_points} pts ≥ premium {entry}"}
+        stop = round_tick(entry - stop_points, tick)
+        qty = lots * lot
+        if entry * qty > s.max_position_value:
+            return {"ok": False, "error": f"cost ₹{entry*qty:,.0f} > max position ₹{s.max_position_value:,.0f}"}
+        try:
+            cash = await asyncio.to_thread(self.broker.available_cash)
+        except BrokerError:
+            cash = 0.0
+        if entry * qty > cash * s.capital_utilisation:
+            return {"ok": False, "error": f"cost ₹{entry*qty:,.0f} > usable cash ₹{cash*s.capital_utilisation:,.0f}"}
+        risk = -net_pnl(entry, stop - 2 * slip, qty, 0.0, s.brokerage_per_order)[0]
+        if risk > s.max_loss_per_trade:
+            return {"ok": False, "error": f"risk ₹{risk:,.0f} > max loss per trade ₹{s.max_loss_per_trade:,.0f}; "
+                                          f"use fewer lots or a tighter stop"}
+        if not await asyncio.to_thread(self._broker_ok):
+            return {"ok": False, "error": "broker connection unhealthy"}
+
+        side = Side.BUY if opt_type == "CE" else Side.SELL      # direction of the NIFTY view
+        spot = self._spot() or 0.0
+        if nifty_stop is not None and (spot - nifty_stop) * side.sign <= 0:
+            return {"ok": False, "error": f"NIFTY stop {nifty_stop} is already broken (spot {spot})"}
+        # no NIFTY stop given: park the invalidation level where it can never trigger
+        und_stop = nifty_stop if nifty_stop is not None else (0.0 if side is Side.BUY else 1e9)
+        target = compute_target(entry, stop, qty, lot, s)
+        reward, ch = net_pnl(entry, target, qty, slip, s.brokerage_per_order)
+        reason = f"manual {int(strike)} {opt_type}, {lots} lot(s), stop {stop_points:g} pts"
+        sig = Signal("NIFTY", "MANUAL", side, spot, und_stop, 0.0, 0.0, reason, now.replace(second=0, microsecond=0))
+        plan = TradePlan(signal=sig, qty=qty, entry_est=entry, stop=stop, target=target, est_charges=ch.total,
+                         est_risk=risk, est_reward=reward, symbol=c.tradingsymbol, lots=lots, lot_size=lot,
+                         underlying_stop=und_stop, opt_type=opt_type, strike=c.strike, expiry=c.expiry)
+        self._log_signal(now, "NIFTY", "MANUAL", side.value, "accepted", [], reason,
+                         {"option": c.tradingsymbol, "lots": lots, "qty": qty, "entry": entry, "stop": stop,
+                          "target": target, "risk": round(risk, 2)})
+        await self._enter(plan, now)
+        if self.pos is None or self.pos.symbol != c.tradingsymbol:
+            return {"ok": False, "error": "order not filled – see events", "plan": {"symbol": c.tradingsymbol,
+                                                                                   "entry": entry, "qty": qty}}
+        if nifty_stop is None:
+            self.pos.extra["no_underlying_stop"] = True
+        p = self.pos
+        return {"ok": True, "symbol": p.symbol, "qty": p.qty, "entry": p.entry_price,
+                "stop": p.extra.get("initial_stop"), "broker_stop": p.stop, "target": p.target}
+
     async def square_off_all(self, reason: str = "manual") -> dict:
         async with self.lock:
             if self.pos:
@@ -913,7 +1002,7 @@ class Engine:
                    "unrealized_net": p.unrealized,
                    "est_charges": round(net_pnl(p.entry_price, p.ltp or p.entry_price, p.qty, 0.0,
                                                 self.s.brokerage_per_order)[1].total, 2),
-                   "underlying_ltp": und.ltp if und else None, "underlying_stop": p.extra.get("underlying_stop"),
+                   "underlying_ltp": und.ltp if und else None, "underlying_stop": None if p.extra.get("no_underlying_stop") else p.extra.get("underlying_stop"),
                    "why": p.extra.get("why", ""), "entry_time": p.entry_time.strftime("%H:%M:%S"),
                    "time_left_sec": max(0, int(self.s.max_hold_minutes * 60 - held)),
                    "initial_stop": p.extra.get("initial_stop"), "peak": p.extra.get("peak"),

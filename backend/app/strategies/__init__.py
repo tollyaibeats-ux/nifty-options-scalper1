@@ -448,7 +448,7 @@ NAMES = {"A": "VWAP Momentum Breakout", "B": "Opening Range Breakout",
          "C": "Trend Pullback", "D": "Momentum Continuation", "E": "Opening Gap",
          "F": "PDH/PDL Break & Retest", "G": "Squeeze Breakout", "H": "Range Edge Bounce",
          "I": "Failed Breakout Trap", "J": "Option-Chain OI Levels",
-         "K": "Price Action: Rejection at Key Level", "L": "Price Action: Inside-Bar Breakout"}
+         "K": "Price Action: Rejection at Key Level", "L": "Price Action: Inside-Bar Breakout", "MANUAL": "Manual entry"}
 
 
 def scan(f: list, i: int, symbol: str, enabled: list[str], ctx: dict) -> tuple[Optional[Signal], str]:

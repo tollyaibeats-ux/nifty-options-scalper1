@@ -62,7 +62,60 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
         <div className="mt-3"><HoldButton label="HOLD FOR EMERGENCY STOP" onConfirm={() => act("/api/control/emergency_stop", {})} /></div>
         <p className="mt-2 text-center text-[11px] text-mute">Stops trading for the day and squares off everything</p>
       </Card>
+
+      {!s.position && s.phase === "IDLE" && <ManualEntryCard s={s} act={act} />}
     </div>
+  );
+}
+
+// ======================================================================= MANUAL ENTRY
+function ManualEntryCard({ s, act }: { s: State; act: Act }) {
+  const [typ, setTyp] = useState<"CE" | "PE">("PE");
+  const [strike, setStrike] = useState("");
+  const [lots, setLots] = useState("1");
+  const [stop, setStop] = useState("");
+  const [niftyStop, setNiftyStop] = useState("");
+  const [expiry, setExpiry] = useState(s.market.expiry ?? "");
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const valid = Number(strike) > 0 && Number(lots) >= 1 && Number(stop) > 0;
+  const field = "w-full rounded-xl border border-line bg-bg p-3 text-base font-mono";
+  const submit = async () => {
+    setBusy(true);
+    await act("/api/manual_entry", {
+      strike: Number(strike), opt_type: typ, lots: Number(lots), stop_points: Number(stop),
+      expiry: expiry || null, nifty_stop: niftyStop ? Number(niftyStop) : null,
+    });
+    setBusy(false);
+    setConfirm(false);
+  };
+  return (
+    <Card title="Manual entry" right={<Badge tone={s.mode === "live" ? "down" : "accent"}>{s.mode.toUpperCase()}</Badge>}>
+      <div className="mb-2 grid grid-cols-2 gap-2">
+        {(["CE", "PE"] as const).map((t) => (
+          <button key={t} onClick={() => setTyp(t)}
+            className={`rounded-xl py-3 text-sm font-semibold ${typ === t ? (t === "CE" ? "bg-up text-black" : "bg-down") : "bg-line"}`}>
+            Buy {t}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="text-[11px] text-mute">Strike<input inputMode="numeric" value={strike} onChange={(e) => setStrike(e.target.value)} placeholder="25900" className={field} /></label>
+        <label className="text-[11px] text-mute">Expiry<input type="date" value={expiry} onChange={(e) => setExpiry(e.target.value)} className={field} /></label>
+        <label className="text-[11px] text-mute">Lots<input inputMode="numeric" value={lots} onChange={(e) => setLots(e.target.value)} className={field} /></label>
+        <label className="text-[11px] text-mute">Stop (premium pts)<input inputMode="decimal" value={stop} onChange={(e) => setStop(e.target.value)} placeholder="15" className={field} /></label>
+        <label className="col-span-2 text-[11px] text-mute">NIFTY exit level (optional)<input inputMode="decimal" value={niftyStop} onChange={(e) => setNiftyStop(e.target.value)} placeholder="none" className={field} /></label>
+      </div>
+      <div className="mt-3"><Btn tone={typ === "CE" ? "up" : "down"} disabled={!valid || busy} onClick={() => setConfirm(true)}>Review order</Btn></div>
+      <p className="mt-2 text-center text-[11px] text-mute">Managed like an auto trade: broker stop, trailing, time stop, {s.limits.square_off} square-off and daily limits</p>
+      <Sheet open={confirm} onClose={() => setConfirm(false)} title={`Buy ${strike} ${typ}`}>
+        <p className="mb-3 text-sm">
+          {lots} lot(s) · expiry {expiry || "nearest"} · stop {stop} pts below fill{niftyStop ? ` · exit if NIFTY crosses ${niftyStop}` : ""}
+        </p>
+        <p className="mb-3 text-xs text-mute">{s.mode === "live" ? "LIVE: a real order goes to Zerodha." : "Paper trade – simulated fill."} Rejected if it breaks your max-loss or position limits.</p>
+        <Btn tone={typ === "CE" ? "up" : "down"} disabled={busy} onClick={submit}>{busy ? "Placing…" : "Confirm buy"}</Btn>
+      </Sheet>
+    </Card>
   );
 }
 
@@ -138,7 +191,7 @@ export function PositionTab({ s, act }: { s: State; act: Act }) {
             className={p.stop_state === "initial" ? "text-down" : "text-up"} />
           <Stat label="Target (premium)" value={p.target.toFixed(2)} className="text-up" />
           <Stat label="NIFTY now" value={p.underlying_ltp?.toFixed(2) ?? "—"} />
-          <Stat label="NIFTY exit level" value={p.underlying_stop.toFixed(2)} className="text-down" />
+          <Stat label="NIFTY exit level" value={p.underlying_stop != null ? p.underlying_stop.toFixed(2) : "—"} className="text-down" />
           <Stat label="Time stop in" value={`${mm}:${ss}`} className={p.time_left_sec < 120 ? "text-warn" : ""} />
           <Stat label="Best premium" value={p.peak?.toFixed(2) ?? "—"} />
           <Stat label="Breakeven at" value={p.be_price?.toFixed(2) ?? "—"} />
