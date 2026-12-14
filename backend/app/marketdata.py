@@ -290,11 +290,15 @@ class KiteFeed:
         if not new:
             return
         if self._ws is not None and self.connected:
-            try:
-                self._ws.subscribe(new)
-                self._ws.set_mode(self._ws.MODE_FULL, new)
-            except Exception as e:
-                log.error("subscribe failed: %s", e)
+            ws = self._ws
+
+            def _sub():
+                try:
+                    ws.subscribe(new)
+                    ws.set_mode(ws.MODE_FULL, new)
+                except Exception as e:
+                    log.error("subscribe failed: %s", e)
+            self._in_reactor(_sub)    # the socket belongs to the Twisted thread
         else:
             self._pending.update(new)
 
@@ -343,6 +347,29 @@ class KiteFeed:
             if self.order_update_cb and data.get("order_id"):
                 loop.call_soon_threadsafe(self.order_update_cb, str(data["order_id"]))
         kws.on_order_update = _on_order_update
-        threading.Thread(target=lambda: kws.connect(threaded=False), daemon=True).start()
-        while True:
-            await asyncio.sleep(3600)
+        # threaded=True: KiteTicker runs Twisted's reactor in its own daemon thread WITHOUT signal
+        # handlers (they only work in the main thread). The reactor can't be restarted in a process,
+        # so after an engine restart (e.g. the next day's Kite login) we only open a new socket on it.
+        from twisted.internet import reactor
+        if reactor.running:
+            reactor.callFromThread(kws.connect, threaded=True)
+        else:
+            kws.connect(threaded=True)
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            # engine stopped/rebuilt: close this socket so it stops feeding the old engine
+            self.connected = False
+            self._in_reactor(kws.close)
+
+    @staticmethod
+    def _in_reactor(fn) -> None:
+        from twisted.internet import reactor
+        try:
+            if reactor.running:
+                reactor.callFromThread(fn)
+            else:
+                fn()
+        except Exception as e:
+            log.error("ticker call failed: %s", e)
