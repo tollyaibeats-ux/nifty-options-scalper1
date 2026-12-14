@@ -170,7 +170,12 @@ export function BacktestTab() {
               <div className="mb-1 flex justify-between text-xs text-mute"><span>{st?.phase}</span><span>{Math.round((st?.progress ?? 0) * 100)}%</span></div>
               <div className="h-2 overflow-hidden rounded-full bg-line"><div className="h-full bg-accent transition-all" style={{ width: `${(st?.progress ?? 0) * 100}%` }} /></div>
               <p className="mt-2 text-[11px] text-mute">Runs on your server. You can close the app and come back. A year takes a few minutes.</p>
-              <div className="mt-3"><Btn tone="mute" onClick={() => api("/api/backtest/cancel", {}).then(loadStatus)}>Cancel</Btn></div>
+              <div className="mt-4 text-center">
+                <button className="text-xs text-mute underline"
+                  onClick={() => { if (window.confirm("Stop this backtest? Progress so far will be lost.")) api("/api/backtest/cancel", {}).then(loadStatus); }}>
+                  Stop backtest
+                </button>
+              </div>
             </div>
           ) : (
             <Btn big onClick={run} disabled={(source === "kite" && !st?.kite_ready) || (source === "saved" && !st?.has_saved_data)}>
