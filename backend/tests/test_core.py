@@ -499,3 +499,30 @@ def test_level_group_routing():
     assert strategy_allowed("K", Side.SELL, "RANGE", s) == ""
     assert strategy_allowed("K", Side.BUY, "DEAD", s)
     assert strategy_allowed("L", Side.BUY, "RANGE", s)            # inside-bar breakouts need a trend
+
+
+# ---------------------------------------------------------------- market hub: stale ticks after a restart
+def test_stale_tick_after_seed_does_not_duplicate_bars():
+    from zoneinfo import ZoneInfo
+    from app.backtest import synthetic_day_bars
+    from app.marketdata import MarketHub
+    from app.models import Tick
+    tz = ZoneInfo(IST)
+    hub = MarketHub()
+    hist = synthetic_day_bars(date(2026, 12, 11), 25700, seed=1, with_volume=True)
+    last = hist.index[-1]
+    hub.seed("X", hist)
+    # first tick after start carries the previous (already seeded) minute's exchange time
+    hub.update(Tick("X", 25710, 1000, last.to_pydatetime() + timedelta(seconds=30)))
+    hub.update(Tick("X", 25712, 1100, last.to_pydatetime() + timedelta(minutes=1, seconds=5)))
+    df = hub.frame("X")
+    assert not df.index.has_duplicates and df.index.is_monotonic_increasing
+    build_features(df)          # used to raise "cannot reindex on an axis with duplicate labels"
+
+
+def test_to_frame_drops_duplicate_minutes():
+    from app.marketdata import MarketHub
+    t = pd.Timestamp("2026-12-14 09:41", tz=IST)
+    bar = dict(open=1, high=1, low=1, close=1, volume=1)
+    df = MarketHub.to_frame([dict(ts=t, **bar), dict(ts=t, **{**bar, "close": 2})])
+    assert len(df) == 1 and df["close"].iloc[0] == 2

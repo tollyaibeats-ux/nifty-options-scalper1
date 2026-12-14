@@ -97,6 +97,13 @@ class MarketHub:
     def _close(self, sym: str) -> None:
         cur = self.current.pop(sym)
         lst = self.bars.setdefault(sym, [])
+        if lst and cur["ts"] <= lst[-1]["ts"]:
+            # A tick stamped with an older exchange/last-trade time (common right after a
+            # restart, when history is already seeded up to the previous minute) built a bar
+            # for a minute we already have. Appending it would create duplicate timestamps,
+            # which breaks pandas alignment in build_features. Keep the existing bar.
+            log.warning("dropping stale %s bar %s (last closed %s)", sym, cur["ts"], lst[-1]["ts"])
+            return
         lst.append(cur)
         if len(lst) > self.MAX_BARS:
             del lst[: len(lst) - self.MAX_BARS]
@@ -114,6 +121,9 @@ class MarketHub:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
         df = pd.DataFrame(lst).set_index("ts")
         df.index = pd.DatetimeIndex(df.index)
+        if not df.index.is_monotonic_increasing or df.index.has_duplicates:
+            # safety net: indicators need one row per minute, in order (last write wins)
+            df = df[~df.index.duplicated(keep="last")].sort_index()
         return df
 
     def data_age(self, sym: str) -> float:
