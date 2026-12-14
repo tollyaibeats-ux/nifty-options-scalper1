@@ -64,6 +64,7 @@ export default function Page() {
   return (
     <div className={`mx-auto min-h-[100dvh] max-w-xl ${live ? "ring-2 ring-inset ring-down/60" : ""}`}>
       <header className="sticky top-0 z-40 border-b border-line bg-bg/90 px-4 pb-2 pt-[calc(env(safe-area-inset-top)+8px)] backdrop-blur">
+        <div className="mb-1 text-center text-[11px] tracking-wide text-mute">Developed by Rajesh Mullapudi</div>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Badge tone={live ? "down" : "accent"}>{live ? "LIVE" : "PAPER"}</Badge>
