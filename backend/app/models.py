@@ -108,6 +108,7 @@ class Tick:
     bid: Optional[float] = None
     ask: Optional[float] = None
     oi: Optional[int] = None
+    prev_close: Optional[float] = None   # exchange's official previous close (Kite ohlc.close)
 
 
 @dataclass

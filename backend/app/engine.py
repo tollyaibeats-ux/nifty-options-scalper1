@@ -978,7 +978,11 @@ class Engine:
                 continue
             ltp = t.ltp if t else float(df["close"].iloc[-1])
             days = sorted(set(df.index.date))
-            prev_close = float(df[df.index.date == days[-2]]["close"].iloc[-1]) if len(days) >= 2 else ltp
+            # the exchange's official close (what Kite shows) – the last 1-minute candle of yesterday
+            # differs because NSE sets the index close from closing-session prices, not the 15:29 bar
+            prev_close = self.hub.prev_close.get(sym)
+            if not prev_close:
+                prev_close = float(df[df.index.date == days[-2]]["close"].iloc[-1]) if len(days) >= 2 else ltp
             out[sym] = {"ltp": round(ltp, 2), "change": round(ltp - prev_close, 2),
                         "change_pct": round((ltp / prev_close - 1) * 100, 2),
                         "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()]}

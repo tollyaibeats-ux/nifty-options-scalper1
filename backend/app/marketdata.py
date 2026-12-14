@@ -53,6 +53,7 @@ class MarketHub:
         self.last_cum_vol: dict[str, int] = {}
         self.last_tick_wall: dict[str, datetime] = {}
         self.oi: dict[str, int] = {}
+        self.prev_close: dict[str, float] = {}
 
     def seed(self, symbol: str, df: pd.DataFrame) -> None:
         self.bars[symbol] = [dict(ts=ts, open=r.open, high=r.high, low=r.low, close=r.close, volume=r.volume)
@@ -64,6 +65,8 @@ class MarketHub:
         self.last_tick[t.symbol] = t
         if t.oi:
             self.oi[t.symbol] = t.oi
+        if t.prev_close:
+            self.prev_close[t.symbol] = t.prev_close
         self.last_tick_wall[t.symbol] = datetime.now(IST)
         minute = t.ts.replace(second=0, microsecond=0)
         if vol_increment is None:
@@ -71,6 +74,16 @@ class MarketHub:
             vol_increment = 0 if prev is None else max(0, t.volume_traded - prev)
             self.last_cum_vol[t.symbol] = t.volume_traded
         cur = self.current.get(t.symbol)
+        lst = self.bars.get(t.symbol)
+        if cur is None and lst and minute <= lst[-1]["ts"]:
+            # late tick for a minute flush() already closed (exchange time lags the wall clock):
+            # fold it into that bar instead of starting a duplicate. Copy-on-write so a snapshot
+            # being read in a worker thread never sees a half-updated bar.
+            if minute == lst[-1]["ts"]:
+                b = lst[-1]
+                lst[-1] = dict(b, high=max(b["high"], t.ltp), low=min(b["low"], t.ltp), close=t.ltp,
+                               volume=b["volume"] + vol_increment)
+            return closed
         if cur and minute > cur["ts"]:
             self._close(t.symbol)
             closed.append(t.symbol)
@@ -331,7 +344,7 @@ class KiteFeed:
                 if ts.tzinfo is None:
                     ts = ts.replace(tzinfo=IST)
                 tick = Tick(sym, float(t["last_price"]), int(t.get("volume_traded") or 0), ts, bid or None, ask or None,
-                            int(t.get("oi") or 0) or None)
+                            int(t.get("oi") or 0) or None, float((t.get("ohlc") or {}).get("close") or 0) or None)
                 loop.call_soon_threadsafe(on_tick, tick, 0 if sym in no_volume else None)
 
         def _on_connect(ws, resp):

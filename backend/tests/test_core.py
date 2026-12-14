@@ -526,3 +526,29 @@ def test_to_frame_drops_duplicate_minutes():
     bar = dict(open=1, high=1, low=1, close=1, volume=1)
     df = MarketHub.to_frame([dict(ts=t, **bar), dict(ts=t, **{**bar, "close": 2})])
     assert len(df) == 1 and df["close"].iloc[0] == 2
+
+
+def test_late_tick_after_flush_merges_into_closed_bar():
+    from zoneinfo import ZoneInfo
+    from app.marketdata import MarketHub
+    from app.models import Tick
+    tz = ZoneInfo(IST)
+    hub = MarketHub()
+    t0 = datetime(2026, 12, 14, 10, 6, 10, tzinfo=tz)
+    hub.update(Tick("X", 100.0, 0, t0), 5)
+    hub.flush(datetime(2026, 12, 14, 10, 7, 0, 200000, tzinfo=tz))      # wall clock rolls first
+    hub.update(Tick("X", 101.0, 0, t0.replace(second=59)), 3)              # late tick stamped 10:06:59
+    hub.update(Tick("X", 102.0, 0, t0.replace(minute=7, second=2)), 1)
+    hub.flush(datetime(2026, 12, 14, 10, 8, 0, tzinfo=tz))
+    df = hub.frame("X")
+    assert list(df.index.minute) == [6, 7]
+    assert df["close"].iloc[0] == 101.0 and df["high"].iloc[0] == 101.0 and df["volume"].iloc[0] == 8
+
+
+def test_index_change_uses_exchange_prev_close():
+    from app.marketdata import MarketHub
+    from app.models import Tick
+    from zoneinfo import ZoneInfo
+    hub = MarketHub()
+    hub.update(Tick("NIFTY 50", 25700.0, 0, datetime(2026, 12, 14, 11, 0, tzinfo=ZoneInfo(IST)), prev_close=25681.0), 0)
+    assert hub.prev_close["NIFTY 50"] == 25681.0
