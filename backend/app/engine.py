@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from dataclasses import replace
 from collections import deque
 from datetime import date, datetime, time, timedelta
 from typing import Optional
@@ -27,9 +28,9 @@ from typing import Optional
 from .backtest import compute_metrics
 from .broker.base import Broker, BrokerError
 from .broker.paper import PaperBroker
-from .charges import net_pnl, target_price_for_net
+from .charges import net_pnl, net_pnl_legs, target_price_for_net
 from .config import Settings
-from .filters import (OptionQuote, breakeven_price, compute_target, trail_stop, PlanContext, breakeven_win_rate, build_option_plan, event_block, expiry_block,
+from .filters import (OptionQuote, breakeven_price, compute_target, lock_stop, trail_stop, PlanContext, breakeven_win_rate, build_option_plan, event_block, expiry_block,
                       load_events, routed_scan)
 from .indicators import build_features
 from .marketdata import UNDERLYING, MarketHub
@@ -72,6 +73,7 @@ class Engine:
         # simulated prices are not worth keeping; real Kite ticks are
         self.recorder = TickRecorder(settings.tick_dir) if (settings.record_ticks and not feed.is_simulated) else None
         self._logged_keys: set = set()
+        self.pending: Optional[dict] = None   # signal waiting for a pullback (PULLBACK_ATR)
 
     # =============================================================== lifecycle
     def now(self) -> datetime:
@@ -188,19 +190,23 @@ class Engine:
         minute = now.replace(second=0, microsecond=0)
         if self.pos is not None and self.phase in ("OPEN", "EXIT_FAILED"):
             await self._monitor(now)
+        if self.pending is not None and self.phase == "IDLE":
+            await self._check_pullback(now)
         if self._last_minute is None or minute > self._last_minute:
             self.hub.flush(now)
             self._last_minute = minute
             self._logged_keys.clear()
             self._recenter_chain()
-            if self.phase == "IDLE":
+            if self.pos is not None and self.phase == "OPEN":
+                await self._on_bar_close(now)
+            if self.phase == "IDLE" and self.pending is None:
                 await self._scan(now)
             return
         # fast mode: re-check the still-forming candle every few seconds so entries happen
         # the moment a level breaks, not up to a minute later at the candle close
         s = self.s
         loop_t = asyncio.get_running_loop().time()
-        if (s.fast_mode and self.phase == "IDLE" and (now - minute).total_seconds() >= s.fast_min_bar_sec
+        if (s.fast_mode and self.phase == "IDLE" and self.pending is None and (now - minute).total_seconds() >= s.fast_min_bar_sec
                 and loop_t - self._last_fast_scan >= s.fast_eval_sec):
             self._last_fast_scan = loop_t
             await self._scan(now, provisional=True)
@@ -323,7 +329,58 @@ class Engine:
             self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "rejected", reasons, sig.reason, extra,
                              provisional)
             return
+        if s.pullback_atr > 0 and not provisional:
+            level = round(sig.ref_price - sig.side.sign * s.pullback_atr * sig.atr, 2)
+            self.pending = {"sig": sig, "level": level, "contract": contract, "key": key,
+                            "until": now + timedelta(minutes=s.pullback_bars)}
+            self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "waiting", [f"buy on dip to {level:.0f}"],
+                             sig.reason, extra, provisional)
+            return
+        if s.pullback_atr > 0:
+            return                      # pullback entries wait for a closed candle
         self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "accepted", [], sig.reason, extra, provisional)
+        await self._enter(plan, now)
+
+    async def _check_pullback(self, now: datetime) -> None:
+        """Buy when NIFTY dips back to the pullback level; give up if the stop breaks or time runs out."""
+        pd_ = self.pending
+        sig, s = pd_["sig"], self.s
+        und = self.hub.last_tick.get(pd_["key"]) or self.hub.last_tick.get(s.index_symbol)
+        if und is None:
+            return
+        bull = sig.side is Side.BUY
+        if now >= pd_["until"] or not (s.trading_start <= now.time() <= s.last_entry):
+            self.pending = None
+            self.event("INFO", f"{sig.strategy}: no pullback to {pd_['level']:.0f}; signal dropped")
+            return
+        if (und.ltp - sig.stop) * sig.side.sign <= 0:
+            self.pending = None
+            self.event("INFO", f"{sig.strategy}: NIFTY broke the stop before the pullback entry; signal dropped")
+            return
+        if (und.ltp > pd_["level"]) if bull else (und.ltp < pd_["level"]):
+            return
+        self.pending = None
+        ok, why = self.risk.can_enter(now, "NIFTY", sig.side.value)
+        if not ok or not self.running:
+            return
+        c = pd_["contract"]
+        qt = self.hub.last_tick.get(c.tradingsymbol)
+        if qt is None:
+            return
+        broker_ok = await asyncio.to_thread(self._broker_ok)
+        try:
+            cash = await asyncio.to_thread(self.broker.available_cash)
+        except BrokerError:
+            cash = 0.0
+        sig2 = replace(sig, ref_price=und.ltp)
+        q = OptionQuote(c, qt.ltp, qt.bid, qt.ask, self.hub.data_age(c.tradingsymbol))
+        plan, reasons = build_option_plan(sig2, q, s, PlanContext(cash, broker_ok, self.hub.data_age(pd_["key"])))
+        if not plan:
+            self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "rejected", reasons, sig.reason)
+            return
+        self._log_signal(now, "NIFTY", sig.strategy, sig.side.value, "accepted", ["bought the pullback"], sig.reason,
+                         {"option": c.tradingsymbol, "lots": plan.lots, "entry": plan.entry_est, "stop": plan.stop,
+                          "target": plan.target})
         await self._enter(plan, now)
 
     def _log_signal(self, now, sym, strat, side, status, reasons, why="", extra=None, fast=False):
@@ -444,21 +501,27 @@ class Engine:
             qty, entry = upd.filled_qty, round(upd.avg_price, 2)
             slip = s.slippage_ticks_per_side * tick
             stop = round(entry - (plan.entry_est - plan.stop), 2)        # keep planned premium distance
+            hard = round(entry - (plan.entry_est - plan.hard_stop), 2) if plan.hard_stop else stop
             target = compute_target(entry, stop, qty, plan.lot_size, s)
             be = breakeven_price(entry, qty, s)
+            lots_now = max(1, qty // max(1, plan.lot_size))
+            split = round(entry + s.split_at_points, 2) if (s.split_at_points > 0 and lots_now >= 2) else None
             self.pos = PositionState(symbol=plan.symbol, strategy=sig.strategy, side=Side.BUY, qty=qty,
-                                     entry_price=entry, entry_time=self.now(), stop=stop, target=target, ltp=entry,
+                                     entry_price=entry, entry_time=self.now(), stop=hard, target=target, ltp=entry,
                                      extra={"intent": key, "tag": intent, "direction": sig.side.value,
                                             "opt_type": plan.opt_type, "strike": plan.strike,
                                             "expiry": plan.expiry.isoformat() if plan.expiry else "",
                                             "lots": max(1, qty // max(1, plan.lot_size)),
                                             "underlying_stop": plan.underlying_stop, "why": sig.reason,
-                                            "initial_stop": stop, "peak": entry, "be_price": be, "last_stop_move": 0.0})
-            self.event("INFO", f"BOUGHT {qty} {plan.symbol} @ {entry} stop {stop} target {target} "
+                                            "initial_stop": stop, "initial_hard": hard, "soft_stop": stop,
+                                            "orig_qty": qty, "legs": [], "split": split, "lot_size": plan.lot_size,
+                                            "peak": entry, "be_price": be, "last_stop_move": 0.0})
+            extra_txt = f" (judged on candle close, broker stop {hard})" if hard != stop else ""
+            self.event("INFO", f"BOUGHT {qty} {plan.symbol} @ {entry} stop {stop}{extra_txt} target {target} "
                                f"[{sig.strategy}: {sig.reason}]")
             buf = s.stop_limit_buffer_ticks * tick
-            sl_req = dict(symbol=plan.symbol, side="SELL", qty=qty, order_type="SL", trigger_price=stop,
-                          price=round(max(tick, stop - buf), 2), tag=(intent[:18] + "SL"), exchange="NFO")
+            sl_req = dict(symbol=plan.symbol, side="SELL", qty=qty, order_type="SL", trigger_price=hard,
+                          price=round(max(tick, hard - buf), 2), tag=(intent[:18] + "SL"), exchange="NFO")
             self.store.audit(self.now(), self.mode, key, "place_sl", "", sl_req)
             try:
                 self.pos.stop_order_id = await self._call(self.broker.place_order, **sl_req)
@@ -498,15 +561,24 @@ class Engine:
                     p.stop_order_id = None
                     await self._exit_locked("sl_missing")
                 return
+        s = self.s
+        if p.extra.get("split") is not None and p.ltp >= p.extra["split"]:
+            async with self.lock:
+                await self._sell_half(p)
+            return
+        held = (now - p.entry_time).total_seconds()
         reason = ""
         if self.risk.must_square_off(now):
             reason = "square_off"
         elif p.ltp >= p.target:
             reason = "target"
-        elif (now - p.entry_time).total_seconds() >= self.s.max_hold_minutes * 60:
+        elif held >= s.max_hold_minutes * 60:
             reason = "time_stop"
-        else:
-            und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(self.s.index_symbol)
+        elif (s.scratch_minutes and held >= s.scratch_minutes * 60
+              and max(p.extra.get("peak", p.entry_price), p.ltp) < p.entry_price + s.scratch_points):
+            reason = "scratch"    # never got going – get out before the stop
+        elif s.stop_basis != "premium" and not s.stop_on_close:
+            und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(s.index_symbol)
             d = Side(p.extra["direction"])
             if und and (und.ltp - p.extra["underlying_stop"]) * d.sign <= 0:
                 reason = "stop"   # the NIFTY level that invalidates the idea was broken
@@ -527,19 +599,29 @@ class Engine:
     @staticmethod
     def _stop_reason(p: PositionState) -> str:
         """'trail' when the stop had been moved up (breakeven / trailing), else a normal 'stop'."""
-        return "trail" if p.stop > p.extra.get("initial_stop", p.stop) + 1e-9 else "stop"
+        moved = p.stop > p.extra.get("initial_hard", p.extra.get("initial_stop", p.stop)) + 1e-9
+        return ("lock" if p.extra.get("locked") else "trail") if moved else "stop"
 
     async def _update_trailing(self, p: PositionState, loop_t: float) -> None:
         """Move the broker stop up as the premium makes new highs (breakeven at +1R, then trail)."""
         s = self.s
-        if not s.trail_enabled or not p.stop_order_id:
-            return
         p.extra["peak"] = max(p.extra.get("peak", p.entry_price), p.ltp)
+        if not p.stop_order_id:
+            return
         new = trail_stop(p.entry_price, p.extra["initial_stop"], p.stop, p.extra["peak"], p.extra["be_price"], s)
+        if not s.stop_on_close:
+            new = lock_stop(p.entry_price, p.extra["peak"], new, p.extra["be_price"], s)
+        await self._move_stop(p, new, loop_t)
+
+    async def _move_stop(self, p: PositionState, new: float, loop_t: float, force: bool = False) -> None:
+        """Raise the resting broker stop to ``new`` (never lowers it)."""
+        s = self.s
+        if not p.stop_order_id:
+            return
         tick = s.tick_size
         if new < p.stop + 2 * tick or new > p.ltp - 2 * tick:
             return                                   # not worth a modification / too close to market
-        if loop_t - p.extra.get("last_stop_move", 0.0) < s.min_stop_update_sec:
+        if not force and loop_t - p.extra.get("last_stop_move", 0.0) < s.min_stop_update_sec:
             return
         p.extra["last_stop_move"] = loop_t
         limit = round(max(tick, new - s.stop_limit_buffer_ticks * tick), 2)
@@ -551,8 +633,91 @@ class Engine:
         self.store.audit(self.now(), self.mode, p.extra["intent"], "move_stop", p.stop_order_id,
                          {"from": p.stop, "to": new, "peak": p.extra["peak"]})
         label = "breakeven" if new <= p.extra["be_price"] + 1e-9 else "trailing"
+        if s.lock_steps and new >= p.entry_price:
+            p.extra["locked"] = True
+            label = "profit-lock"
         self.event("INFO", f"{label} stop {p.symbol}: {p.stop} -> {new} (best {p.extra['peak']})")
         p.stop = new
+        p.extra["soft_stop"] = max(p.extra.get("soft_stop", new), new)
+
+    async def _on_bar_close(self, now: datetime) -> None:
+        """Checks made only on a CLOSED 1-minute candle (STOP_ON_CLOSE): NIFTY invalidation, the first
+        premium stop, and profit locks. The wider broker stop keeps guarding in between."""
+        p, s = self.pos, self.s
+        if p is None or not s.stop_on_close:
+            return
+        reason = ""
+        if s.stop_basis != "premium":
+            key = UNDERLYING if self.hub.bars.get(UNDERLYING) else s.index_symbol
+            bars = self.hub.bars.get(key)
+            if bars:
+                close = bars[-1]["close"]
+                d = Side(p.extra["direction"])
+                if (close - p.extra["underlying_stop"]) * d.sign <= 0:
+                    reason = "stop"
+        if not reason and s.stop_basis != "nifty" and p.ltp <= p.extra.get("soft_stop", p.stop):
+            reason = self._stop_reason(p)
+        if reason:
+            self.event("INFO", f"{p.symbol}: stop confirmed on candle close")
+            async with self.lock:
+                await self._exit_locked(reason)
+            return
+        new = lock_stop(p.entry_price, p.ltp, p.stop, p.extra["be_price"], s)
+        if new > p.stop:
+            await self._move_stop(p, new, asyncio.get_running_loop().time(), force=True)
+
+    async def _sell_half(self, p: PositionState) -> None:
+        """Book half the lots at the first target; the rest keeps running with its stop at breakeven."""
+        s = self.s
+        p.extra["split"] = None
+        lot = max(1, p.extra.get("lot_size", 1))
+        hq = (p.qty // lot // 2) * lot
+        if hq <= 0:
+            return
+        self.phase = "EXITING"          # quantity is changing: keep reconciliation quiet
+        try:
+            await self._sell_half_inner(p, hq)
+        finally:
+            if self.pos is not None and self.phase == "EXITING":
+                self.phase = "OPEN"
+
+    async def _sell_half_inner(self, p: PositionState, hq: int) -> None:
+        s = self.s
+        if p.stop_order_id:
+            sl = await self._cancel_and_settle(p.stop_order_id)
+            if sl.status == "COMPLETE":
+                p.stop_order_id = None
+                await self._finalize(sl.avg_price, self._stop_reason(p))
+                return
+            if not sl.is_final:
+                self.event("CRIT", "could not cancel SL to book half; will exit fully")
+                await self._exit_locked("split_failed")
+                return
+            p.stop_order_id = None
+            if sl.filled_qty:
+                p.extra["legs"].append((sl.filled_qty, sl.avg_price))
+                p.qty -= sl.filled_qty
+        fills, left = await self._sell_qty(p, min(hq, p.qty), "H")
+        for q, px in fills:
+            p.extra["legs"].append((q, px))
+            p.qty -= q
+        if p.qty <= 0:
+            await self._finalize(p.extra["legs"][-1][1], "target")
+            return
+        tick = s.tick_size
+        new = max(p.stop, p.extra["be_price"])
+        sl_req = dict(symbol=p.symbol, side="SELL", qty=p.qty, order_type="SL", trigger_price=new,
+                      price=round(max(tick, new - s.stop_limit_buffer_ticks * tick), 2),
+                      tag=(p.extra["tag"][:17] + "S2"), exchange="NFO")
+        try:
+            p.stop_order_id = await self._call(self.broker.place_order, **sl_req)
+            p.stop = new
+            p.extra["soft_stop"] = max(p.extra.get("soft_stop", new), new)
+            self.event("INFO", f"booked {sum(q for q, _ in fills)} {p.symbol} at the first target; "
+                               f"rest {p.qty} runs with stop at breakeven {new}")
+        except BrokerError as e:
+            self.event("CRIT", f"stop for the remaining half FAILED ({e}); closing")
+            await self._exit_locked("sl_failed")
 
     async def _exit_locked(self, reason: str) -> None:
         """Sell the option we hold. Caller must hold self.lock."""
@@ -577,12 +742,26 @@ class Engine:
                 fills.append((sl.filled_qty, sl.avg_price))
             p.stop_order_id = None
         remaining = p.qty - sum(q for q, _ in fills)
+        more, remaining = await self._sell_qty(p, remaining, "X")
+        fills += more
+        p.extra["fills"] = fills
+        if remaining > 0:
+            self.phase = "EXIT_FAILED"
+            self.risk.halt("exit not confirmed")
+            self.event("CRIT", f"EXIT NOT CONFIRMED: {remaining} {p.symbol} still open – retrying; check Kite now")
+            return
+        avg = sum(q * px for q, px in fills) / sum(q for q, _ in fills)
+        await self._finalize(round(avg, 2), reason)
+
+    async def _sell_qty(self, p: PositionState, remaining: int, code: str) -> tuple[list, int]:
+        """Sell ``remaining`` units with marketable limit orders (up to 5 tries). Returns (fills, unsold)."""
+        fills: list[tuple[int, float]] = []
         for attempt in range(5):
             if remaining <= 0 or p.symbol not in self.hub.last_tick:
                 break
             price = self._px(p.symbol, Side.SELL, self.s.marketable_limit_buffer_ticks * (attempt + 1))
             req = dict(symbol=p.symbol, side="SELL", qty=remaining, order_type="LIMIT", price=price,
-                       tag=(p.extra["tag"][:17] + f"X{attempt}"), exchange="NFO")
+                       tag=(p.extra["tag"][:17] + f"{code}{attempt}"), exchange="NFO")
             self.store.audit(self.now(), self.mode, p.extra["intent"], "place_exit", "", req)
             try:
                 oid = await self._call(self.broker.place_order, **req)
@@ -597,25 +776,21 @@ class Engine:
             if upd.filled_qty:
                 fills.append((upd.filled_qty, upd.avg_price))
                 remaining -= upd.filled_qty
-        p.extra["fills"] = fills
-        if remaining > 0:
-            self.phase = "EXIT_FAILED"
-            self.risk.halt("exit not confirmed")
-            self.event("CRIT", f"EXIT NOT CONFIRMED: {remaining} {p.symbol} still open – retrying; check Kite now")
-            return
-        avg = sum(q * px for q, px in fills) / sum(q for q, _ in fills)
-        await self._finalize(round(avg, 2), reason)
+        return fills, remaining
 
     async def _finalize(self, exit_px: float, reason: str) -> None:
         p = self.pos
         now = self.now()
-        net, ch = net_pnl(p.entry_price, exit_px, p.qty, 0.0, self.s.brokerage_per_order)
-        rec = TradeRecord(p.symbol, p.strategy, p.extra.get("opt_type", ""), p.qty, p.entry_time, p.entry_price, now,
-                          exit_px, reason, round((exit_px - p.entry_price) * p.qty, 2), round(ch.total, 2),
-                          round(net, 2), p.stop, p.target, self.mode)
+        legs = list(p.extra.get("legs", [])) + ([(p.qty, exit_px)] if p.qty > 0 else [])
+        net, ch = net_pnl_legs(p.entry_price, legs, self.s.brokerage_per_order)
+        q = sum(a for a, _ in legs)
+        avg = round(sum(a * b for a, b in legs) / q, 2)
+        rec = TradeRecord(p.symbol, p.strategy, p.extra.get("opt_type", ""), q, p.entry_time, p.entry_price, now,
+                          avg, reason, round((avg - p.entry_price) * q, 2), round(ch.total, 2),
+                          round(net, 2), p.extra.get("initial_stop", p.stop), p.target, self.mode)
         self.store.add_trade(rec)
         self.risk.on_trade_closed(now, net, "NIFTY", p.extra.get("direction", "BUY"), reason)
-        self.event("INFO", f"SOLD {p.symbol} @ {exit_px} ({reason}) net ₹{net:.2f} after ₹{ch.total:.2f} charges")
+        self.event("INFO", f"SOLD {p.symbol} @ {avg} ({reason}) net ₹{net:.2f} after ₹{ch.total:.2f} charges")
         self.pos = None
         self.phase = "IDLE"
         self._refresh_perf()
@@ -732,7 +907,9 @@ class Engine:
             pos = {"symbol": p.symbol, "strategy": p.strategy, "strategy_name": NAMES.get(p.strategy, ""),
                    "opt_type": p.extra.get("opt_type"), "strike": p.extra.get("strike"),
                    "expiry": p.extra.get("expiry"), "lots": p.extra.get("lots"), "qty": p.qty,
-                   "entry_price": p.entry_price, "ltp": p.ltp, "stop": p.stop, "target": p.target,
+                   "entry_price": p.entry_price, "ltp": p.ltp, "target": p.target,
+                   "stop": max(p.stop, p.extra.get("soft_stop", p.stop)), "broker_stop": p.stop,
+                   "booked": [{"qty": q, "price": px} for q, px in p.extra.get("legs", [])],
                    "unrealized_net": p.unrealized,
                    "est_charges": round(net_pnl(p.entry_price, p.ltp or p.entry_price, p.qty, 0.0,
                                                 self.s.brokerage_per_order)[1].total, 2),

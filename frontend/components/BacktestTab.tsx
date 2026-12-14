@@ -12,10 +12,15 @@ type StratRes = {
   name: string; group: string; full: Metrics; rejections: Record<string, number>; equity_oos: Eq;
   walk_forward: { oos_metrics: Metrics; eligible_for_forward_test: boolean; gate_failures: string[]; folds: unknown[] };
 };
+type CompareRow = {
+  key: string; name: string; trades: number; win_rate?: number; profit_factor?: number | null; net_total?: number;
+  per_month: number; avg_win?: number; avg_loss?: number; max_drawdown?: number; max_consecutive_losses?: number;
+  losing_months: number; exit_reasons?: Record<string, number>; monthly?: Record<string, number>;
+};
 type Report = {
-  available: boolean; generated?: string; synthetic?: boolean;
+  available: boolean; generated?: string; synthetic?: boolean; mode?: string; compare?: CompareRow[];
   data?: { source: string; underlying: string; from: string; to: string; trading_days: number; iv: string };
-  settings?: { target_mode: string; target_rr: number; target_amount?: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
+  settings?: { strategies?: string[]; lots?: number; target_mode: string; target_rr: number; target_amount?: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
   premium_model?: string;
   combined?: { metrics: Metrics; equity: Eq; rejections: Record<string, number> };
   strategies?: Record<string, StratRes>;
@@ -103,6 +108,49 @@ function StrategyRow({ k, r }: { k: string; r: StratRes }) {
   );
 }
 
+function CompareCard({ rep }: { rep: Report }) {
+  const rows = rep.compare ?? [];
+  const best = rows.filter((r) => r.trades >= 20).sort((a, b) => b.per_month - a.per_month)[0];
+  const [open, setOpen] = useState<string | null>(null);
+  return (
+    <Card title="Which fix helps · same data, same signals">
+      {rep.synthetic && <p className="mb-3 rounded-lg bg-warn/15 p-2 text-xs text-warn">Simulated prices – pipeline check only.</p>}
+      <p className="mb-3 text-xs text-mute">
+        {rep.data?.from} → {rep.data?.to} · {rep.data?.trading_days} trading days · strategies {rep.settings?.strategies?.join(", ")} ·
+        {" "}{rep.settings?.lots} lots · 1 trade a day. Each “+” row is the fixed 10/20-point setup plus that one fix.
+      </p>
+      <div className="divide-y divide-line">
+        {rows.map((r) => (
+          <div key={r.key} className="py-2">
+            <button className="flex w-full items-center justify-between text-left" onClick={() => setOpen(open === r.key ? null : r.key)}>
+              <div className="pr-2">
+                <div className="text-sm">{r.name} {best?.key === r.key && <Badge tone="up">BEST</Badge>}</div>
+                <div className="text-[11px] text-mute">
+                  {r.trades} trades · win {pct(r.win_rate ?? 0)} · PF {r.profit_factor ?? "–"} · losing months {r.losing_months}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className={`text-sm font-semibold ${pnlColor(r.per_month)}`}>{inr(r.per_month, 0)}/mo</div>
+                <div className="text-[11px] text-mute">total {inr(r.net_total ?? 0, 0)}</div>
+              </div>
+            </button>
+            {open === r.key && (
+              <div className="mt-2 space-y-1 text-[11px] text-mute">
+                <div>Avg win {inr(r.avg_win ?? 0, 0)} · avg loss {inr(r.avg_loss ?? 0, 0)} · max drawdown {inr(r.max_drawdown ?? 0, 0)} ·
+                  worst losing streak {r.max_consecutive_losses}</div>
+                <div>Exits: {Object.entries(r.exit_reasons ?? {}).map(([k, v]) => `${k} ${v}`).join(" · ")}</div>
+                <div>Months: {Object.entries(r.monthly ?? {}).map(([k, v]) => `${k.slice(2)} ${inr(v, 0)}`).join(" · ")}</div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <a href="/api/backtest/trades.csv" className="mt-4 block text-center text-sm text-accent">Download all trades (CSV)</a>
+      <p className="mt-2 text-[11px] text-mute">Tap a row for details. Fewer than 20 trades is too few to judge.</p>
+    </Card>
+  );
+}
+
 export function BacktestTab() {
   const [st, setSt] = useState<Status | null>(null);
   const [rep, setRep] = useState<Report | null>(null);
@@ -111,6 +159,7 @@ export function BacktestTab() {
   const [rr, setRr] = useState<number>(0);   // 0 = use the server's own target settings
   const [regime, setRegime] = useState<"on" | "off">("on");
   const [strats, setStrats] = useState<"active" | "pa" | "all">("active");
+  const [kind, setKind] = useState<"normal" | "compare">("normal");
   const STRAT_SETS: Record<string, string[] | undefined> = {
     active: undefined,                       // the server's ENABLED_STRATEGIES
     pa: ["K", "L"],                          // price action only
@@ -139,7 +188,8 @@ export function BacktestTab() {
     try {
       const st = STRAT_SETS[strats];
       await api("/api/backtest/run", { source, days, ...(rr > 0 ? { target_rr: rr } : {}), regime_filter: regime === "on",
-                                       ...(st ? { strategies: st } : {}) });
+                                       ...(st ? { strategies: st } : {}),
+                                       ...(kind === "compare" ? { compare: true, lots: 2 } : {}) });
       await loadStatus();
     } catch (e) { setErr((e as Error).message); }
   };
@@ -150,6 +200,10 @@ export function BacktestTab() {
     <div className="space-y-3">
       <Card title="Run a backtest" right={running ? <Badge tone="accent">RUNNING</Badge> : null}>
         <div className="space-y-4">
+          <div>
+            <div className="mb-2 text-xs text-mute">Test</div>
+            <Chips value={kind} set={setKind} options={[["normal", "Normal"], ["compare", "Compare stop fixes (2 lots, 1/day)"]]} />
+          </div>
           <div>
             <div className="mb-2 text-xs text-mute">Data</div>
             <Chips value={source} set={setSource} options={[
@@ -165,10 +219,10 @@ export function BacktestTab() {
             <div className="mb-2 text-xs text-mute">Period</div>
             <Chips value={days} set={setDays} options={[[90, "3 months"], [180, "6 months"], [365, "1 year"], [730, "2 years"]]} />
           </div>
-          <div>
+          {kind === "normal" && <div>
             <div className="mb-2 text-xs text-mute">Profit target (after charges)</div>
             <Chips value={rr} set={setRr} options={[[0, "My settings"], [1, "1.0× risk"], [1.5, "1.5× risk"], [2, "2.0× risk"]]} />
-          </div>
+          </div>}
           <div>
             <div className="mb-2 text-xs text-mute">Strategies</div>
             <Chips value={strats} set={setStrats} options={[["active", "My active set"], ["pa", "Price action only (K, L)"], ["all", "All (A–L)"]]} />
@@ -199,7 +253,9 @@ export function BacktestTab() {
         </div>
       </Card>
 
-      {rep?.available && c && (
+      {rep?.available && rep.mode === "compare" && <CompareCard rep={rep} />}
+
+      {rep?.available && rep.mode !== "compare" && c && (
         <>
           <Card title="Result · all strategies together">
             {rep.synthetic && <p className="mb-3 rounded-lg bg-warn/15 p-2 text-xs text-warn">Simulated prices – pipeline check only.</p>}

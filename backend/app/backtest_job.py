@@ -25,6 +25,7 @@ import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -175,6 +176,58 @@ def evaluate_combined(df: pd.DataFrame, s: Settings, vix, events) -> dict:
             "trades": [t.as_dict() for t in r.trades]}
 
 
+# ============================================================================ comparison of stop / exit fixes
+
+FIXED = {"stop_points": 10.0, "target_points": 20.0, "stop_basis": "premium", "trail_enabled": False}
+VARIANTS: list[tuple[str, str, dict]] = [
+    ("now", "Current rules", {}),
+    ("fixed", "Fixed 10-pt stop / 20-pt target", dict(FIXED)),
+    ("close", "+ stop judged on candle close (15-pt backup)", {**FIXED, "stop_on_close": True, "backup_stop_points": 15}),
+    ("nifty", "+ NIFTY-level stop on close (15-pt backup)",
+     {**FIXED, "stop_points": 0.0, "stop_basis": "nifty", "stop_on_close": True, "backup_stop_points": 15}),
+    ("pullback", "+ buy the pullback, not the breakout", {**FIXED, "pullback_atr": 0.3, "pullback_bars": 3}),
+    ("morning", "+ 9:30–11:30 entries only", {**FIXED, "trading_start": dtime(9, 30), "last_entry": dtime(11, 30)}),
+    ("locks", "+ profit locks (+10 → +1, +15 → +8)", {**FIXED, "lock_steps": "10:1,15:8"}),
+    ("split", "+ book 1 lot at +10, rest at breakeven", {**FIXED, "split_at_points": 10.0}),
+    ("scratch", "+ exit if not +5 within 10 min", {**FIXED, "scratch_minutes": 10, "scratch_points": 5.0}),
+    ("all", "All fixes together",
+     {**FIXED, "stop_points": 0.0, "stop_basis": "nifty", "stop_on_close": True, "backup_stop_points": 15,
+      "pullback_atr": 0.3, "pullback_bars": 3, "trading_start": dtime(9, 30), "last_entry": dtime(11, 30),
+      "lock_steps": "10:1,15:8", "split_at_points": 10.0, "scratch_minutes": 10, "scratch_points": 5.0,
+      "max_hold_minutes": 30}),
+]
+
+
+def compare_settings(s: Settings, lots: int = 2) -> Settings:
+    """Common ground for the comparison: 1 trade a day, fixed lots, and a loss cap that lets every variant
+    (including the 15-point backup stop) use the same number of lots."""
+    loss_cap = max(s.max_loss_per_trade or 0, 2300.0 * lots / 2)
+    return s.model_copy(update={"max_trades_per_day": 1, "max_lots": lots, "max_loss_per_trade": loss_cap,
+                                "max_position_value": max(s.max_position_value or 0, 200.0 * 65 * lots),
+                                "max_daily_loss": max(s.max_daily_loss or 0, loss_cap * 2),
+                                "daily_profit_limit": max(s.daily_profit_limit or 0, 10_000.0),
+                                "max_target_atr": max(s.max_target_atr, 4.0)})
+
+
+def evaluate_variant(key: str, df: pd.DataFrame, s: Settings, vix, events) -> dict:
+    try:
+        os.nice(5)
+    except Exception:
+        pass
+    name, upd = next((n, u) for k, n, u in VARIANTS if k == key)
+    ss = s.model_copy(update=upd)
+    r = run_backtest(df, ss, vix, events=events)
+    m = compute_metrics(r.trades)
+    keep = ("trades", "win_rate", "profit_factor", "net_total", "expectancy", "avg_win", "avg_loss",
+            "max_drawdown", "max_consecutive_losses", "total_charges", "exit_reasons", "monthly")
+    months = len(m.get("monthly") or {}) or 1
+    return {"key": key, "name": name, **{k: m.get(k) for k in keep},
+            "per_month": round((m.get("net_total") or 0) / months, 2),
+            "losing_months": sum(1 for v in (m.get("monthly") or {}).values() if v < 0),
+            "rejections": dict(sorted(r.rejections.items(), key=lambda x: -x[1])[:5]),
+            "trades_list": [{**t.as_dict(), "variant": key} for t in r.trades]}
+
+
 # ============================================================================ job runner (main process)
 
 class BacktestJob:
@@ -273,6 +326,10 @@ class BacktestJob:
         s = s.model_copy(update=upd)
         events = load_events(s.events_file)
 
+        if p.get("compare"):
+            await self._run_compare(p, df, vix, src, s, events, source, n_days)
+            return
+
         # ------------------------------------------------ 3. evaluate in worker processes
         workers = max(1, int(os.getenv("BACKTEST_WORKERS", "1")))
         # "spawn": the server is multi-threaded, and forking a threaded process can deadlock
@@ -318,9 +375,49 @@ class BacktestJob:
         self.state.update(status="done", phase="done", progress=1.0, finished=datetime.now().isoformat())
 
 
+    async def _run_compare(self, p, df, vix, src, s, events, source, n_days) -> None:
+        """Same data, same signals: current rules vs each stop/exit fix vs all fixes together."""
+        s = compare_settings(s, int(p.get("lots") or 2))
+        workers = max(1, int(os.getenv("BACKTEST_WORKERS", "1")))
+        self.ex = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+        loop = asyncio.get_running_loop()
+        base = 0.25 if source == "kite" else 0.05
+        keys = [k for k, _, _ in VARIANTS]
+        jobs = {loop.run_in_executor(self.ex, evaluate_variant, k, df, s, vix, events): k for k in keys}
+        results: dict[str, dict] = {}
+        self._set(f"comparing fixes (0/{len(keys)})", base)
+        while jobs:
+            done, _ = await asyncio.wait(jobs.keys(), return_when=asyncio.FIRST_COMPLETED)
+            for fut in done:
+                k = jobs.pop(fut)
+                results[k] = fut.result()
+                self._set(f"comparing fixes ({len(results)}/{len(keys)})", base + (1 - base) * len(results) / len(keys))
+            if self.cancelled:
+                return
+        rows = [results[k] for k in keys]
+        trades = [t for r in rows for t in r.pop("trades_list")]
+        report = {
+            "generated": datetime.now().isoformat(), "params": p, "synthetic": source == "simulated", "mode": "compare",
+            "data": {"source": source, "underlying": src, "from": str(df.index[0].date()), "to": str(df.index[-1].date()),
+                     "trading_days": n_days, "bars": len(df),
+                     "iv": "India VIX" if vix is not None and len(vix) else "fixed 13%"},
+            "settings": {"strategies": s.enabled_strategies, "lots": s.max_lots, "trades_per_day": 1,
+                         "max_loss_per_trade": s.max_loss_per_trade, "regime_filter": s.regime_filter},
+            "premium_model": "Black-Scholes on NIFTY + India VIX as IV + spread & slippage (expired option prices are "
+                             "not available from Kite)",
+            "compare": rows,
+            "combined": {"metrics": {k: v for k, v in results["all"].items() if k not in ("key", "name")}},
+            "strategies": {},
+        }
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        REPORT_PATH.write_text(json.dumps(report, default=str))
+        TRADES_PATH.write_text(trades_csv(trades))
+        self.state.update(status="done", phase="done", progress=1.0, finished=datetime.now().isoformat())
+
+
 def trades_csv(trades: list[dict]) -> str:
     buf = io.StringIO()
-    cols = ["entry_time", "exit_time", "strategy", "symbol", "side", "qty", "entry_price", "exit_price", "stop", "target",
+    cols = (["variant"] if trades and "variant" in trades[0] else []) + ["entry_time", "exit_time", "strategy", "symbol", "side", "qty", "entry_price", "exit_price", "stop", "target",
             "exit_reason", "gross_pnl", "charges", "net_pnl"]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()

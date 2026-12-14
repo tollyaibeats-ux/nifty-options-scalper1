@@ -51,6 +51,7 @@ class TradePlan:
     opt_type: str = ""
     strike: float = 0.0
     expiry: Optional[date] = None
+    hard_stop: float = 0.0         # broker stop when the first stop is judged on candle closes (0 = same as stop)
 
     @property
     def reward_risk(self) -> float:

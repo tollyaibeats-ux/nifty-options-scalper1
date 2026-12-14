@@ -187,6 +187,8 @@ class BacktestBody(BaseModel):
     target_rr: Optional[float] = None
     regime_filter: Optional[bool] = None
     strategies: Optional[list[str]] = None
+    compare: Optional[bool] = None    # compare the stop / exit fixes side by side (1 trade a day, fixed lots)
+    lots: Optional[int] = None
 
 
 def _kite_for_backtest():
@@ -206,6 +208,8 @@ async def backtest_run(body: BacktestBody, _: str = Depends(require_session)):
         raise HTTPException(400, "days must be between 20 and 1100")
     if body.target_rr is not None and not (0.5 <= body.target_rr <= 5):
         raise HTTPException(400, "target_rr must be between 0.5 and 5")
+    if body.lots is not None and not (1 <= body.lots <= 3):
+        raise HTTPException(400, "lots must be 1, 2 or 3")
     params = {k: v for k, v in body.model_dump().items() if v is not None}
     try:
         A.backtest.start(params, _kite_for_backtest)

@@ -121,3 +121,26 @@ def test_backtest_validation(client):
     assert client.post("/api/backtest/run", json={"source": "simulated", "strategies": ["J"]}, headers=H).json()["ok"]
     st = _wait(client)
     assert st["status"] == "error" and "cannot be backtested" in st["error"]
+
+
+@pytest.mark.asyncio
+async def test_compare_run_writes_side_by_side_report(tmp_path, monkeypatch):
+    import app.backtest_job as bj
+    from app.config import Settings
+    monkeypatch.setattr(bj, "REPORT_PATH", tmp_path / "r.json")
+    monkeypatch.setattr(bj, "TRADES_PATH", tmp_path / "t.csv")
+    s = Settings(max_position_value=36000, max_loss_per_trade=1500, max_daily_loss=3000, daily_profit_limit=6000,
+                 regime_filter=False)
+    job = bj.BacktestJob(s)
+    job.start({"source": "simulated", "days": 60, "compare": True, "lots": 2, "strategies": ["K", "L", "C"]},
+              lambda: None)
+    await job.task
+    assert job.state["status"] == "done", job.state
+    import json
+    rep = json.loads((tmp_path / "r.json").read_text())
+    assert rep["mode"] == "compare" and [r["key"] for r in rep["compare"]][0] == "now"
+    assert {r["key"] for r in rep["compare"]} == {k for k, _, _ in bj.VARIANTS}
+    assert rep["settings"]["lots"] == 2 and rep["settings"]["trades_per_day"] == 1
+    for r in rep["compare"]:
+        assert "per_month" in r and "trades_list" not in r
+    assert (tmp_path / "t.csv").read_text().startswith("variant,")

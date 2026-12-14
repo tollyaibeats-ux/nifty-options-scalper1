@@ -118,6 +118,19 @@ class Settings(BaseModel):
     winner_cap_r: float = 4.0              # with let_winners_run, still take profit at +4R
     min_stop_update_sec: float = 2.0       # don't modify the broker stop more often than this
 
+    # ---------------- noise-proof stops & profit locks (all OFF by default) ----------------
+    stop_points: float = 0.0               # >0: fixed premium stop this many points below the entry
+    target_points: float = 0.0             # >0: fixed premium target this many points above the entry
+    stop_basis: str = "both"               # both | premium | nifty  (nifty = exit when NIFTY breaks the setup level)
+    stop_on_close: bool = False            # judge the first stop on a CLOSED 1-minute candle, not on a touch
+    backup_stop_points: float = 15.0       # with stop_on_close / nifty basis: hard broker stop this far below entry
+    lock_steps: str = ""                   # e.g. "10:1,15:8": at +10 pts lock the stop at entry+1, at +15 at +8
+    split_at_points: float = 0.0           # >0 and ≥2 lots: sell half at entry + this, rest stops at breakeven
+    scratch_minutes: int = 0               # >0: exit if the trade has not reached +SCRATCH_POINTS by then
+    scratch_points: float = 5.0
+    pullback_atr: float = 0.0              # >0: after a signal, wait for NIFTY to dip this many ATRs before buying
+    pullback_bars: int = 3                 # ... for at most this many minutes
+
     # ---------------- execution ----------------
     entry_fill_timeout_sec: float = 3.0
     exit_fill_timeout_sec: float = 2.0
@@ -131,6 +144,22 @@ class Settings(BaseModel):
     database_url: str = "sqlite:///./data/scalper.db"
     data_source: str = "simulated"
     live_trading_allowed: bool = False
+
+    def locks(self) -> list[tuple[float, float]]:
+        """Parsed LOCK_STEPS as [(profit points, locked stop points above entry)], smallest first."""
+        out = []
+        for part in (self.lock_steps or "").replace(" ", "").split(","):
+            if ":" in part:
+                a, b = part.split(":", 1)
+                try:
+                    out.append((float(a), float(b)))
+                except ValueError:
+                    pass
+        return sorted(out)
+
+    def soft_first_stop(self) -> bool:
+        """True when the first stop is judged on candle closes and a wider broker stop guards the gap."""
+        return self.stop_on_close or self.stop_basis == "nifty"
 
     @classmethod
     def from_env(cls) -> "Settings":

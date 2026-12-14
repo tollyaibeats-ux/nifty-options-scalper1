@@ -22,17 +22,17 @@ Execution model (pessimistic):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from .charges import net_pnl
+from .charges import net_pnl, net_pnl_legs
 from .config import Settings
 from .filters import (OptionQuote, PlanContext, breakeven_price, build_option_plan, compute_target, event_block,
-                      expiry_block, routed_scan, trail_stop)
+                      expiry_block, lock_stop, routed_scan, trail_stop)
 from .indicators import build_features
 from .models import Side, TradeRecord
 from .options import (OptionContract, bs_price, option_type_for, pick_strike, round_tick, weekly_expiry_for,
@@ -89,6 +89,9 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
     rej: dict[str, int] = {}
     n_sig = 0
     pos = None
+    pending = None                  # signal waiting for a pullback (PULLBACK_ATR)
+    soft = s.stop_on_close and s.stop_basis != "nifty"      # first premium stop judged on candle closes
+    use_und = s.stop_basis != "premium"                     # NIFTY invalidation level is a stop
 
     def prem(spot, ts, strike, typ, iv, expiry):
         t = years_to_expiry(ts.to_pydatetime(), expiry)
@@ -96,6 +99,40 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
 
     def bump(k):
         rej[k] = rej.get(k, 0) + 1
+
+    def quote(spot, ts, strike, typ, iv, expiry):
+        mid = prem(spot, ts, strike, typ, iv, expiry)
+        c = OptionContract(f"NIFTY{expiry:%y%m%d}{int(strike)}{typ}", 0, expiry, strike, typ, s.lot_size, tick)
+        return OptionQuote(c, round_tick(mid, tick), round_tick(mid - half, tick), round_tick(mid + half, tick), 0.0)
+
+    def open_pos(plan, sig, entry, fill_ts, entry_k, strike, typ, expiry):
+        stop = round_tick(entry - (plan.entry_est - plan.stop), tick)
+        hard = round_tick(entry - (plan.entry_est - plan.hard_stop), tick) if plan.hard_stop else stop
+        lots = max(1, plan.qty // plan.lot_size)
+        split = round_tick(entry + s.split_at_points, tick) if (s.split_at_points > 0 and lots >= 2) else None
+        return dict(symbol=plan.symbol, strategy=sig.strategy, dir=sig.side, typ=typ, strike=strike, expiry=expiry,
+                    qty=plan.qty, orig_qty=plan.qty, lot_size=plan.lot_size, legs=[], entry=entry,
+                    entry_time=fill_ts.to_pydatetime(), entry_ts=fill_ts, entry_k=entry_k, stop=stop, hard=hard,
+                    initial_stop=stop, initial_hard=hard, target=compute_target(entry, stop, plan.qty, plan.lot_size, s),
+                    und_stop=plan.underlying_stop, peak=entry, be=breakeven_price(entry, plan.qty, s), split=split)
+
+    def close_pos(t, exit_px, why):
+        nonlocal pos
+        exit_px = round_tick(exit_px, tick)
+        legs = pos["legs"] + [(pos["qty"], exit_px)]
+        net, ch = net_pnl_legs(pos["entry"], legs, s.brokerage_per_order)
+        q = pos["orig_qty"]
+        avg = sum(a * b for a, b in legs) / q
+        trades.append(TradeRecord(pos["symbol"], pos["strategy"], pos["typ"], q, pos["entry_time"], pos["entry"],
+                                  t.to_pydatetime(), round(avg, 2), why, round((avg - pos["entry"]) * q, 2),
+                                  round(ch.total, 2), round(net, 2), pos["initial_stop"], pos["target"], "backtest"))
+        risk.on_trade_closed(t.to_pydatetime(), net, "NIFTY", pos["dir"].value, why)
+        pos = None
+
+    def stop_why():
+        if pos["hard"] <= pos["initial_hard"] + 1e-9:
+            return "stop"
+        return "lock" if (s.lock_steps or pos["legs"]) else "trail"
 
     for k, r in enumerate(rows):
         t = r.Index
@@ -111,34 +148,87 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
             p_open = P(r.open)
             p_hi = P(r.high if bull else r.low)
             p_lo = P(r.low if bull else r.high)
+            p_close = P(r.close)
+            und_beyond = lambda x: (x <= pos["und_stop"]) if bull else (x >= pos["und_stop"])
+            und_touch = use_und and not s.stop_on_close and und_beyond(r.low if bull else r.high)
             exit_px, why = None, ""
-            und_broken = (r.low <= pos["und_stop"]) if bull else (r.high >= pos["und_stop"])
             if t.time() >= s.square_off or t.date() != pos["entry_time"].date():
                 exit_px, why = p_open - half - slip, "square_off"
-            elif p_lo <= pos["stop"] or und_broken:
-                prem_at_inval = P(pos["und_stop"]) if und_broken else pos["stop"]
-                level = max(pos["stop"], prem_at_inval) if und_broken else pos["stop"]
-                base = min(p_open, level)  # gap through -> fill at the open
-                exit_px = base - half - 2 * slip
-                why = "trail" if pos["stop"] > pos["initial_stop"] + 1e-9 else "stop"
-            elif p_hi >= pos["target"] + tick:
-                exit_px, why = pos["target"], "target"
-            elif (t - pos["entry_ts"]).total_seconds() / 60 >= s.max_hold_minutes:
-                exit_px, why = P(r.close) - half - slip, "time_stop"
-            if exit_px is not None:
-                exit_px = round_tick(exit_px, tick)
-                net, ch = net_pnl(pos["entry"], exit_px, pos["qty"], 0.0, s.brokerage_per_order)
-                trades.append(TradeRecord(pos["symbol"], pos["strategy"], pos["typ"], pos["qty"], pos["entry_time"],
-                                          pos["entry"], t.to_pydatetime(), exit_px, why,
-                                          round((exit_px - pos["entry"]) * pos["qty"], 2), round(ch.total, 2),
-                                          round(net, 2), pos["stop"], pos["target"], "backtest"))
-                risk.on_trade_closed(t.to_pydatetime(), net, "NIFTY", pos["dir"].value, why)
-                pos = None
+            elif p_lo <= pos["hard"] or und_touch:
+                level = max(pos["hard"], P(pos["und_stop"])) if und_touch else pos["hard"]
+                exit_px = min(p_open, level) - half - 2 * slip            # gap through -> fill at the open
+                why = stop_why()
             else:
-                # trailing stop: use THIS bar's best premium for the NEXT bar (never same-bar hindsight)
+                if pos["split"] is not None and p_hi >= pos["split"] + tick:
+                    hq = (pos["qty"] // pos["lot_size"] // 2) * pos["lot_size"]
+                    pos["legs"].append((hq, pos["split"]))
+                    pos["qty"] -= hq
+                    pos["split"] = None
+                    pos["hard"] = max(pos["hard"], pos["be"])   # rest can no longer turn into a loss
+                    pos["stop"] = max(pos["stop"], pos["be"])
+                mins = (t - pos["entry_ts"]).total_seconds() / 60
+                if p_hi >= pos["target"] + tick:
+                    exit_px, why = pos["target"], "target"
+                elif use_und and s.stop_on_close and und_beyond(r.close):
+                    exit_px, why = p_close - half - slip, "stop"
+                elif soft and p_close <= pos["stop"]:
+                    exit_px, why = p_close - half - slip, stop_why()
+                elif (s.scratch_minutes and mins + 1 >= s.scratch_minutes
+                      and max(pos["peak"], p_hi) < pos["entry"] + s.scratch_points):
+                    exit_px, why = p_close - half - slip, "scratch"
+                elif mins >= s.max_hold_minutes:
+                    exit_px, why = p_close - half - slip, "time_stop"
+            if exit_px is not None:
+                close_pos(t, exit_px, why)
+            else:
+                # stop moves use THIS bar for the NEXT bar (never same-bar hindsight)
                 pos["peak"] = max(pos["peak"], p_hi)
-                pos["stop"] = trail_stop(pos["entry"], pos["initial_stop"], pos["stop"], pos["peak"], pos["be"], s)
+                new = trail_stop(pos["entry"], pos["initial_stop"], pos["stop"], pos["peak"], pos["be"], s)
+                ref = p_close if s.stop_on_close else pos["peak"]
+                new = lock_stop(pos["entry"], ref, new, pos["be"], s)
+                if new > pos["stop"] + 1e-9:   # the stop really moved up (trail / lock)
+                    pos["stop"] = new
+                    pos["hard"] = max(pos["hard"], new)   # profit protection always rests at the broker (touch)
             continue
+
+        # ------------------------------------------------ waiting for a pullback entry
+        if pending is not None:
+            sig = pending["sig"]
+            bull = sig.side is Side.BUY
+            if t.date() != pending["day"] or k > pending["until"]:
+                bump("no pullback")
+                pending = None
+            else:
+                reached = (r.low <= pending["level"]) if bull else (r.high >= pending["level"])
+                broke = (r.low <= sig.stop) if bull else (r.high >= sig.stop)
+                if broke:
+                    bump("pullback broke the stop")
+                    pending = None
+                elif reached:
+                    fill = min(r.open, pending["level"]) if bull else max(r.open, pending["level"])
+                    pending_ = pending
+                    pending = None
+                    ok, why = risk.can_enter(t.to_pydatetime(), "NIFTY", sig.side.value)
+                    if not ok:
+                        continue
+                    sig2 = replace(sig, ref_price=float(fill))
+                    q = quote(fill, t, pending_["strike"], pending_["typ"], ivs[k], pending_["expiry"])
+                    plan, reasons = build_option_plan(sig2, q, s, PlanContext(10 ** 12, True, 0.0))
+                    if not plan:
+                        for x in reasons:
+                            bump(_reason_key(x))
+                        continue
+                    risk.record_order_attempt(t.to_pydatetime())
+                    pos = open_pos(plan, sig2, plan.entry_est, t, k + 1, pending_["strike"], pending_["typ"],
+                                   pending_["expiry"])
+                    risk.on_entry_filled()
+                    # same-bar crash after the fill: the broker stop would have triggered
+                    p_lo = prem(r.low if bull else r.high, t, pos["strike"], pos["typ"], ivs[k], pos["expiry"])
+                    if p_lo <= pos["hard"]:
+                        close_pos(t, pos["hard"] - half - 2 * slip, "stop")
+                continue
+            if pending is not None:
+                continue
 
         # ------------------------------------------------ look for an entry at this bar's close
         if k + 1 >= len(rows):
@@ -166,13 +256,16 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
         typ = option_type_for(sig.side)
         choice = s.range_strike_choice if GROUPS.get(sig.strategy) == "range" else s.strike_choice
         strike = pick_strike(r.close, sig.side, s.strike_step, choice)
-        mid = prem(r.close, t + timedelta(minutes=1), strike, typ, ivs[k], expiry)
-        c = OptionContract(f"NIFTY{expiry:%y%m%d}{int(strike)}{typ}", 0, expiry, strike, typ, s.lot_size, tick)
-        q = OptionQuote(c, round_tick(mid, tick), round_tick(mid - half, tick), round_tick(mid + half, tick), 0.0)
+        q = quote(r.close, t + timedelta(minutes=1), strike, typ, ivs[k], expiry)
         plan, reasons = build_option_plan(sig, q, s, PlanContext(10 ** 12, True, 0.0))
         if not plan:
             for x in reasons:
                 bump(_reason_key(x))
+            continue
+        if s.pullback_atr > 0:
+            level = r.close - sig.side.sign * s.pullback_atr * sig.atr
+            pending = dict(sig=sig, level=level, until=k + s.pullback_bars, day=t.date(), strike=strike, typ=typ,
+                           expiry=expiry)
             continue
         risk.record_order_attempt(now_close)
         nxt = rows[k + 1]
@@ -183,12 +276,7 @@ def run_backtest(df: pd.DataFrame, s: Settings, vix: Optional[pd.DataFrame] = No
             continue
         entry = round_tick(prem(nxt.open, nxt.Index, strike, typ, ivs[k + 1], expiry) + half + slip, tick)
         # keep the planned premium DISTANCES to stop/target, re-anchored on the actual fill
-        stop = round_tick(entry - (plan.entry_est - plan.stop), tick)
-        target = compute_target(entry, stop, plan.qty, plan.lot_size, s)
-        pos = dict(symbol=c.tradingsymbol, strategy=sig.strategy, dir=sig.side, typ=typ, strike=strike, expiry=expiry,
-                   qty=plan.qty, entry=entry, entry_time=nxt.Index.to_pydatetime(), entry_ts=nxt.Index,
-                   entry_k=k + 1, stop=stop, target=target, und_stop=plan.underlying_stop, initial_stop=stop, peak=entry,
-                   be=breakeven_price(entry, plan.qty, s))
+        pos = open_pos(plan, sig, entry, nxt.Index, k + 1, strike, typ, expiry)
         risk.on_entry_filled()
 
     return BacktestResult(trades, rej, n_sig)

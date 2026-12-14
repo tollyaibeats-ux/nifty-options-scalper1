@@ -63,6 +63,21 @@ def net_pnl(entry: float, exit_: float, qty: int, slippage_per_side: float = 0.0
     return (exit_ - entry) * qty - ch.total, ch
 
 
+def net_pnl_legs(entry: float, legs: list[tuple[int, float]], brokerage_per_order: float = 20.0
+                 ) -> tuple[float, ChargeBreakdown]:
+    """Net P&L when one buy is sold in several pieces [(qty, price), ...] (one buy order, one sell order per leg)."""
+    qty = sum(q for q, _ in legs)
+    buy_val = entry * qty
+    sell_val = sum(q * px for q, px in legs)
+    turnover = buy_val + sell_val
+    brokerage = brokerage_per_order * (1 + len(legs))
+    exchange = EXCHANGE_TXN_PCT * turnover
+    sebi = SEBI_PER_RUPEE * turnover
+    ch = ChargeBreakdown(brokerage, STT_SELL_PCT * sell_val, exchange, sebi, STAMP_BUY_PCT * buy_val,
+                         GST_PCT * (brokerage + exchange + sebi), 0.0)
+    return sell_val - buy_val - ch.total, ch
+
+
 def target_price_for_net(entry: float, qty: int, lot_size: int, mode: str, amount: float,
                          slippage_per_side: float, tick: float = 0.05, brokerage_per_order: float = 20.0) -> float:
     """Smallest tick-aligned exit premium that yields the configured NET profit.

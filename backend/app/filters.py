@@ -201,10 +201,19 @@ def build_option_plan(sig: Signal, q: OptionQuote, s: Settings, m: PlanContext) 
     if und_dist > s.max_stop_atr * sig.atr:
         return None, [f"stop too wide ({und_dist:.1f} pts > {s.max_stop_atr}×ATR)"]
     prem_dist = max(s.delta_est * und_dist, 4 * tick)
+    if s.stop_points > 0:
+        prem_dist = s.stop_points                  # fixed premium stop chosen by the user
     if prem_dist > entry * s.max_premium_stop_pct / 100:
         return None, [f"premium stop {prem_dist:.1f} > {s.max_premium_stop_pct:.0f}% of premium"]
     stop = round_tick(entry - prem_dist, tick)
-    stop_fill = stop - 2 * slip
+    hard = 0.0
+    if s.soft_first_stop():
+        # the first stop is judged on candle closes; a wider resting broker stop guards against crashes
+        hard_dist = max(s.backup_stop_points, prem_dist) if s.backup_stop_points > 0 else prem_dist
+        if hard_dist >= entry - tick:
+            return None, [f"backup stop {hard_dist:.0f} pts ≥ premium"]
+        hard = round_tick(entry - hard_dist, tick)
+    stop_fill = (hard or stop) - 2 * slip            # size on the WORST case: the broker stop
 
     # --- size in whole lots
     def risk_for(lots: int) -> float:
@@ -239,7 +248,7 @@ def build_option_plan(sig: Signal, q: OptionQuote, s: Settings, m: PlanContext) 
     return TradePlan(signal=sig, qty=qty, entry_est=entry, stop=stop, target=target, est_charges=ch.total,
                      est_risk=risk, est_reward=reward, symbol=q.contract.tradingsymbol, lots=lots, lot_size=lot,
                      underlying_stop=und_stop, opt_type=q.contract.opt_type, strike=q.contract.strike,
-                     expiry=q.contract.expiry), []
+                     expiry=q.contract.expiry, hard_stop=hard), []
 
 
 def compute_target(entry: float, stop: float, qty: int, lot: int, s: Settings) -> float:
@@ -253,6 +262,8 @@ def compute_target(entry: float, stop: float, qty: int, lot: int, s: Settings) -
     slip = s.slippage_ticks_per_side * tick
     if s.let_winners_run:
         return round(entry + s.winner_cap_r * (entry - stop), 2)     # far cap; the trailing stop decides
+    if s.target_points > 0:
+        return round(entry + s.target_points, 2)                      # fixed points target chosen by the user
     if s.target_mode.value == "risk_multiple":
         risk = -net_pnl(entry, stop - 2 * slip, qty, 0.0, s.brokerage_per_order)[0]
         return target_price_for_net(entry, qty, lot, "total_net", s.target_rr * max(risk, 0.0), slip, tick,
@@ -286,6 +297,17 @@ def trail_stop(entry: float, initial_stop: float, current_stop: float, peak: flo
         new = max(new, be_price)
     if peak - entry >= s.trail_start_r * r:
         new = max(new, peak - s.trail_gap_r * r)
+    tick = s.tick_size
+    return round(math.floor(new / tick + 1e-9) * tick, 2)
+
+
+def lock_stop(entry: float, ref: float, current_stop: float, be_price: float, s: Settings) -> float:
+    """Profit locks (LOCK_STEPS): once ``ref`` (best or closing premium) is X points above the entry,
+    the stop goes to entry + Y (Y ≤ 0 means the breakeven price incl. charges). Never moves the stop down."""
+    new = current_stop
+    for pts, keep in s.locks():
+        if ref - entry >= pts - 1e-9:
+            new = max(new, be_price if keep <= 0 else entry + keep)
     tick = s.tick_size
     return round(math.floor(new / tick + 1e-9) * tick, 2)
 
