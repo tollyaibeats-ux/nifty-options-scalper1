@@ -33,6 +33,8 @@ An automated intraday system that **buys NIFTY 50 weekly options only**. It buys
    | H | Range edge bounce | range |
    | I | Failed breakout trap | range |
    | J | Option-chain OI support/resistance bounce (live only) | range |
+   | K | Price action: pin bar / engulfing rejection at a key level (VWAP, PDH/PDL, opening range, round 100s, S/R) | with the trend, or either way in a range |
+   | L | Price action: inside-bar breakout | trend |
 
    Range trades use **in-the-money** strikes (higher delta, less time decay), must fit their target inside the range, and are switched off on expiry day by default.
 3. Trading is also blocked when:

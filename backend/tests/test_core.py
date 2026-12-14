@@ -451,3 +451,51 @@ def test_min_stop_widens_noise_stops_and_shrinks_size():
     assert plan.underlying_stop == pytest.approx(24000.0 - 12.0)   # widened to 1 ATR
     tight, _ = build_option_plan(sig, _q(), S(target_amount=6, min_reward_risk=0.1, max_lots=3, min_stop_atr=0.0), _ctx())
     assert tight.underlying_stop == 23998.0 and plan.entry_est - plan.stop > tight.entry_est - tight.stop
+
+
+# ---------------------------------------------------------------- price action K / L
+PA = dict(or_high=float("nan"), or_low=float("nan"), res=float("nan"), sup=float("nan"), vwap=23950.0)
+
+
+def test_k_pin_bar_at_round_number_long():
+    from app.strategies import strategy_k_level_rejection as K
+    rows = bars(dict(PA), dict(PA, open=24012, high=24014, low=24006, close=24008),
+                dict(PA, open=24009, high=24012, low=24000.5, close=24011))     # hammer tagging 24000
+    sig = K(rows, 2, "NIFTY", {})
+    assert sig and sig.side is Side.BUY and "24000" in sig.reason and sig.stop < 24000.5
+
+
+def test_k_bearish_engulfing_at_vwap():
+    from app.strategies import strategy_k_level_rejection as K
+    rows = bars(dict(PA), dict(PA, vwap=24050.0, open=24040, high=24049, low=24039, close=24048),
+                dict(PA, vwap=24050.0, open=24050, high=24051, low=24034, close=24036))
+    sig = K(rows, 2, "NIFTY", {})
+    assert sig and sig.side is Side.SELL and "VWAP" in sig.reason and sig.stop > 24051
+
+
+def test_k_ignores_rejection_away_from_levels():
+    from app.strategies import strategy_k_level_rejection as K
+    rows = bars(dict(PA), dict(PA, open=24062, high=24064, low=24056, close=24058),
+                dict(PA, open=24059, high=24062, low=24050.5, close=24061))     # hammer at 24050: no level
+    assert K(rows, 2, "NIFTY", {}) is None
+
+
+def test_l_inside_bar_breakout():
+    from app.strategies import strategy_l_inside_bar as L
+    rows = bars(dict(), dict(open=24000, high=24015, low=23995, close=24012),    # mother bar (20 pts)
+                dict(open=24010, high=24012, low=24003, close=24006),            # inside bar
+                dict(open=24008, high=24020, low=24007, close=24019))            # breaks mother high
+    sig = L(rows, 3, "NIFTY", {})
+    assert sig and sig.side is Side.BUY and sig.stop < 24003
+    rows[2].high = 24016                                                         # not inside any more
+    assert L(rows, 3, "NIFTY", {}) is None
+
+
+def test_level_group_routing():
+    from app.filters import strategy_allowed
+    s = S()
+    assert strategy_allowed("K", Side.BUY, "UP", s) == ""
+    assert strategy_allowed("K", Side.SELL, "UP", s)              # no counter-trend rejection trades
+    assert strategy_allowed("K", Side.SELL, "RANGE", s) == ""
+    assert strategy_allowed("K", Side.BUY, "DEAD", s)
+    assert strategy_allowed("L", Side.BUY, "RANGE", s)            # inside-bar breakouts need a trend

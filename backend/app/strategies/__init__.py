@@ -324,6 +324,106 @@ def strategy_j_oi_levels(f: list, i: int, symbol: str, ctx: dict) -> Optional[Si
     return None
 
 
+# ----------------------------------------------------------------------------- price action
+
+def _pin_bull(r) -> bool:
+    """Hammer / bullish pin bar: long lower wick (≥ 2× body, ≥ 55% of the range), closes in the top 40%."""
+    rng = r.high - r.low
+    if rng <= 0:
+        return False
+    body = abs(r.close - r.open)
+    lower = min(r.open, r.close) - r.low
+    return lower >= 2 * max(body, 0.05 * rng) and lower >= 0.55 * rng and (r.close - r.low) / rng >= 0.6
+
+
+def _pin_bear(r) -> bool:
+    rng = r.high - r.low
+    if rng <= 0:
+        return False
+    body = abs(r.close - r.open)
+    upper = r.high - max(r.open, r.close)
+    return upper >= 2 * max(body, 0.05 * rng) and upper >= 0.55 * rng and (r.high - r.close) / rng >= 0.6
+
+
+def _engulf_bull(r, p) -> bool:
+    return p.close < p.open and r.close > r.open and r.close >= p.open and r.open <= p.close and \
+        (r.close - r.open) > (p.open - p.close)
+
+
+def _engulf_bear(r, p) -> bool:
+    return p.close > p.open and r.close < r.open and r.close <= p.open and r.open >= p.close and \
+        (r.open - r.close) > (p.close - p.open)
+
+
+def key_levels(r, step: int = 100) -> list[tuple[float, str]]:
+    """Levels price-action traders watch: VWAP, yesterday's high/low, the opening range,
+    pivot support/resistance, and round NIFTY numbers (every 100 points)."""
+    lv = [(r.vwap, "VWAP"), (r.pdh, "PDH"), (r.pdl, "PDL"), (r.or_high, "OR high"), (r.or_low, "OR low"),
+          (r.res, "resistance"), (r.sup, "support")]
+    base = math.floor(r.close / step) * step
+    lv += [(base, f"{base:.0f}"), (base + step, f"{base + step:.0f}")]
+    return [(v, n) for v, n in lv if _ok(v)]
+
+
+def strategy_k_level_rejection(f: list, i: int, symbol: str, ctx: dict) -> Optional[Signal]:
+    """Price action: a rejection candle (pin bar or engulfing) exactly AT a key level.
+
+    Bullish: the candle's low tags a level from above (within 0.25 ATR), it closes back
+    above the level, and it is a hammer/pin bar or a bullish engulfing bar.  Bearish: mirror.
+    Stop: beyond the rejection wick.  The regime router only lets it trade WITH the trend
+    (or either way inside a clear range).
+    """
+    if i < 2:
+        return None
+    r, p = f[i], f[i - 1]
+    if not _ok(r.atr) or r.atr <= 0 or (r.high - r.low) < 0.6 * r.atr:   # tiny candles carry no message
+        return None
+    tol = 0.25 * r.atr
+    levels = key_levels(r, ctx.get("round_step", 100))
+    if _pin_bull(r) or _engulf_bull(r, p):
+        low = min(r.low, p.low) if _engulf_bull(r, p) else r.low
+        hits = [(v, n) for v, n in levels if low - tol <= v <= low + tol and r.close > v]
+        if hits:
+            v, n = max(hits, key=lambda x: x[0])
+            stop = low - 0.15 * r.atr
+            kind = "pin bar" if _pin_bull(r) else "bullish engulfing"
+            return _sig(symbol, "K", Side.BUY, r, stop, 1.7, f"{kind} rejecting {n} {v:.0f}")
+    if _pin_bear(r) or _engulf_bear(r, p):
+        high = max(r.high, p.high) if _engulf_bear(r, p) else r.high
+        hits = [(v, n) for v, n in levels if high - tol <= v <= high + tol and r.close < v]
+        if hits:
+            v, n = min(hits, key=lambda x: x[0])
+            stop = high + 0.15 * r.atr
+            kind = "pin bar" if _pin_bear(r) else "bearish engulfing"
+            return _sig(symbol, "K", Side.SELL, r, stop, 1.7, f"{kind} rejecting {n} {v:.0f}")
+    return None
+
+
+def strategy_l_inside_bar(f: list, i: int, symbol: str, ctx: dict) -> Optional[Signal]:
+    """Price action: inside-bar breakout in the trend direction.
+
+    Bar i-2 is the 'mother' bar, bar i-1 sits completely inside it (a pause), and bar i
+    closes beyond the mother bar's high (bullish) or low (bearish) with a solid body.
+    Stop: the other side of the inside bar.  Trend group: only with the 5-min trend.
+    """
+    if i < 3:
+        return None
+    m, ib, r = f[i - 2], f[i - 1], f[i]
+    if not _ok(r.atr) or r.atr <= 0:
+        return None
+    mrng = m.high - m.low
+    if mrng < 0.8 * r.atr or not (ib.high <= m.high and ib.low >= m.low) or (ib.high - ib.low) > 0.7 * mrng:
+        return None
+    rng = r.high - r.low
+    if rng <= 0 or abs(r.close - r.open) < 0.5 * rng:
+        return None
+    if r.close > m.high and r.close > r.open and r.close - m.high <= 0.6 * r.atr:
+        return _sig(symbol, "L", Side.BUY, r, ib.low - 0.1 * r.atr, 1.6, "inside-bar breakout up")
+    if r.close < m.low and r.close < r.open and m.low - r.close <= 0.6 * r.atr:
+        return _sig(symbol, "L", Side.SELL, r, ib.high + 0.1 * r.atr, 1.6, "inside-bar breakout down")
+    return None
+
+
 STRATEGIES: dict[str, Callable] = {
     "A": strategy_a_vwap_momentum,
     "B": strategy_b_orb,
@@ -335,16 +435,20 @@ STRATEGIES: dict[str, Callable] = {
     "H": strategy_h_range_bounce,
     "I": strategy_i_failed_breakout,
     "J": strategy_j_oi_levels,
+    "K": strategy_k_level_rejection,
+    "L": strategy_l_inside_bar,
 }
 
 GROUPS = {"A": "trend", "C": "trend", "D": "trend", "F": "trend",
           "B": "breakout", "E": "breakout", "G": "breakout",
-          "H": "range", "I": "range", "J": "range"}
+          "H": "range", "I": "range", "J": "range",
+          "K": "level", "L": "trend"}   # level: with the trend, or either way inside a range
 
 NAMES = {"A": "VWAP Momentum Breakout", "B": "Opening Range Breakout",
          "C": "Trend Pullback", "D": "Momentum Continuation", "E": "Opening Gap",
          "F": "PDH/PDL Break & Retest", "G": "Squeeze Breakout", "H": "Range Edge Bounce",
-         "I": "Failed Breakout Trap", "J": "Option-Chain OI Levels"}
+         "I": "Failed Breakout Trap", "J": "Option-Chain OI Levels",
+         "K": "Price Action: Rejection at Key Level", "L": "Price Action: Inside-Bar Breakout"}
 
 
 def scan(f: list, i: int, symbol: str, enabled: list[str], ctx: dict) -> tuple[Optional[Signal], str]:

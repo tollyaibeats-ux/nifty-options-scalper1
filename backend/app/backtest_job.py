@@ -42,7 +42,7 @@ HISTORY_DIR = Path(os.getenv("HISTORY_DIR", "./data/history"))
 REPORT_PATH = Path(os.getenv("BACKTEST_REPORT", "./data/backtest_report.json"))
 TRADES_PATH = REPORT_PATH.with_name("backtest_trades.csv")
 FILES = {"index": "NIFTY_50.csv", "vix": "INDIA_VIX.csv", "fut": "NIFTY_FUT.csv"}
-BACKTESTABLE = list("ABCDEFGHI")   # J needs live open interest, which Kite does not keep for expired options
+BACKTESTABLE = list("ABCDEFGHIKL")   # J needs live open interest, which Kite does not keep for expired options
 
 
 # ============================================================================ data

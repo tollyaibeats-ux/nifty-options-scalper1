@@ -102,7 +102,7 @@ class Settings(BaseModel):
     assumed_spread: float = 0.10           # backtest only (₹ per unit, full spread)
 
     # ---------------- strategies ----------------
-    enabled_strategies: list[str] = Field(default_factory=lambda: list("ABCDEFGHIJ"))
+    enabled_strategies: list[str] = Field(default_factory=lambda: list("ABCDEFGHIJKL"))
 
     # ---------------- fast scalping ----------------
     fast_mode: bool = True                 # also check setups on the still-forming candle, every few seconds

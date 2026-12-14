@@ -77,6 +77,10 @@ def strategy_allowed(strategy: str, side: Side, regime: str, s: Settings) -> str
         return f"{strategy} needs a {'up' if side is Side.BUY else 'down'}trend (market: {regime})"
     if g == "range":
         return "" if regime == "RANGE" else f"{strategy} needs a range (market: {regime})"
+    if g == "level":
+        if regime == "RANGE" or (regime, side) in (("UP", Side.BUY), ("DOWN", Side.SELL)):
+            return ""
+        return f"{strategy} trades with the trend or inside a range (market: {regime})"
     return ""
 
 
@@ -91,7 +95,8 @@ def routed_scan(rows: list, i: int, symbol: str, s: Settings, ctx: dict):
     for k in s.enabled_strategies:
         if s.regime_filter:
             g = GROUPS.get(k, "trend")
-            if regime == "CHAOS" or (g == "range" and regime != "RANGE") or (g == "trend" and regime not in ("UP", "DOWN")):
+            if regime == "CHAOS" or (g == "range" and regime != "RANGE") or (g == "trend" and regime not in ("UP", "DOWN")) \
+                    or (g == "level" and regime not in ("UP", "DOWN", "RANGE")):
                 continue
         sig = STRATEGIES[k](rows, i, symbol, ctx)
         if sig is not None and not strategy_allowed(k, sig.side, regime, s):
