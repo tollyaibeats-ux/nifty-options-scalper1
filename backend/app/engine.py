@@ -35,6 +35,7 @@ from .filters import (OptionQuote, breakeven_price, compute_target, lock_stop, t
 from .indicators import build_features
 from .marketdata import UNDERLYING, MarketHub
 from .models import OrderUpdate, PositionState, Side, Signal, TradePlan, TradeRecord
+from .momentum import MomentumDetector
 from .options import option_type_for, pick_strike, round_tick
 from .risk import RiskManager
 from .store import Store
@@ -74,6 +75,8 @@ class Engine:
         self.recorder = TickRecorder(settings.tick_dir) if (settings.record_ticks and not feed.is_simulated) else None
         self._logged_keys: set = set()
         self.pending: Optional[dict] = None   # signal waiting for a pullback (PULLBACK_ATR)
+        self.momo = MomentumDetector()
+        self.momo_recent: deque = deque(maxlen=30)   # bursts seen today (newest first)
 
     # =============================================================== lifecycle
     def now(self) -> datetime:
@@ -118,6 +121,8 @@ class Engine:
     # =============================================================== data
     def _on_tick(self, tick, vol) -> None:
         self.hub.update(tick, vol)
+        if tick.symbol == self.s.index_symbol:
+            self.momo.add(tick.ts, tick.ltp)
         if self.recorder is not None:
             self.recorder.add(tick)
         if isinstance(self.broker, PaperBroker):
@@ -188,6 +193,8 @@ class Engine:
     async def _tick_timer(self) -> None:
         now = self.now()
         minute = now.replace(second=0, microsecond=0)
+        if self.s.momentum_enabled:
+            await self._momentum_tick(now)
         if self.pos is not None and self.phase in ("OPEN", "EXIT_FAILED"):
             await self._monitor(now)
         if self.pending is not None and self.phase == "IDLE":
@@ -227,6 +234,9 @@ class Engine:
         """provisional=True: evaluate the still-forming candle (fast mode). Its volume is
         projected to a full minute so volume filters compare like with like."""
         s = self.s
+        if s.momentum_only:
+            self.note = "momentum-only mode: waiting for a sudden NIFTY burst"
+            return
         if not (s.trading_start <= now.time() <= s.last_entry):
             self.note = "outside entry window"
             return
@@ -448,7 +458,7 @@ class Engine:
         sig, s = plan.signal, self.s
         tick = s.tick_size
         # manual / one-tap trades may repeat within a minute: their key includes seconds
-        stamp = f"{sig.bar_time:%H%M%S}" if sig.strategy in ("MANUAL", "SCALP") else f"{sig.bar_time:%H%M}"
+        stamp = f"{sig.bar_time:%H%M%S}" if sig.strategy in ("MANUAL", "SCALP", "MOMO") else f"{sig.bar_time:%H%M}"
         intent = f"{plan.opt_type}{int(plan.strike)}{stamp}{sig.strategy}"
         key = f"{now:%Y%m%d}:{intent}"
         async with self.lock:
@@ -504,7 +514,7 @@ class Engine:
             slip = s.slippage_ticks_per_side * tick
             stop = round(entry - (plan.entry_est - plan.stop), 2)        # keep planned premium distance
             hard = round(entry - (plan.entry_est - plan.hard_stop), 2) if plan.hard_stop else stop
-            if sig.strategy in ("MANUAL", "SCALP") and plan.target > plan.entry_est:
+            if sig.strategy in ("MANUAL", "SCALP", "MOMO") and plan.target > plan.entry_est:
                 target = round(entry + (plan.target - plan.entry_est), 2)   # keep the user's chosen distance
             else:
                 target = compute_target(entry, stop, qty, plan.lot_size, s)
@@ -577,7 +587,7 @@ class Engine:
             reason = "square_off"
         elif p.ltp >= p.target:
             reason = "target"
-        elif held >= s.max_hold_minutes * 60:
+        elif held >= s.max_hold_minutes * 60 or (p.strategy == "MOMO" and held >= s.momentum_max_hold_sec):
             reason = "time_stop"
         elif (s.scratch_minutes and held >= s.scratch_minutes * 60
               and max(p.extra.get("peak", p.entry_price), p.ltp) < p.entry_price + s.scratch_points):
@@ -837,6 +847,45 @@ class Engine:
         self.risk.st.manual_pause = False
         self.event("INFO", "resumed")
 
+    # =============================================================== momentum bursts
+    async def _momentum_tick(self, now: datetime) -> None:
+        """Detect a sudden NIFTY burst on the live ticks and buy WITH it (CE up / PE down)."""
+        s, m = self.s, self.momo
+        m.points, m.window_sec, m.recent_sec = s.burst_points, s.burst_window_sec, s.burst_recent_sec
+        m.recent_fraction, m.min_ticks = s.burst_recent_fraction, s.burst_min_ticks
+        b = m.check(now)
+        if b is None:
+            return
+        info = b.as_dict()
+        side = Side.BUY if b.direction == "UP" else Side.SELL
+        typ = "CE" if side is Side.BUY else "PE"
+        why = f"NIFTY {b.points:+.1f} pts in {b.seconds:.0f}s ({b.recent_points:+.1f} in the last {s.burst_recent_sec:.0f}s)"
+        reasons = []
+        if not self.running:
+            reasons.append("auto-trading is off")
+        elif self.risk.st.manual_pause:
+            reasons.append("paused")
+        elif self.pos is not None or self.phase != "IDLE":
+            reasons.append("already in a trade")
+        elif not (s.momentum_start <= now.time() <= s.momentum_last_entry):
+            reasons.append("outside momentum window")
+        else:
+            ok, r = self.risk.can_enter(now, "NIFTY", side.value)
+            if not ok:
+                reasons.append(r)
+        info["action"] = "skipped: " + reasons[0] if reasons else "buying " + typ
+        self.momo_recent.appendleft(info)
+        self.event("INFO", f"momentum burst {b.direction}: {why}" + (f" – {reasons[0]}" if reasons else ""))
+        if reasons:
+            self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", reasons, why)
+            return
+        strike = pick_strike(b.price, side, s.strike_step, s.momentum_strike)
+        res = await self.manual_entry(strike, typ, s.momentum_lots, s.momentum_stop_points,
+                                      target_points=s.momentum_target_points, tag="MOMO", manual=False)
+        if not res.get("ok"):
+            info["action"] = "not filled: " + str(res.get("error", ""))
+            self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", [str(res.get("error", ""))], why)
+
     async def quick_scalp(self, opt_type: str, lots: Optional[int] = None, target_points: Optional[float] = None,
                           stop_points: Optional[float] = None) -> dict:
         """One-tap scalp: nearest weekly expiry, strike from SCALP_STRIKE around the live NIFTY price,
@@ -856,7 +905,7 @@ class Engine:
 
     async def manual_entry(self, strike: float, opt_type: str, lots: int, stop_points: float,
                            expiry: Optional[date] = None, nifty_stop: Optional[float] = None,
-                           target_points: Optional[float] = None, tag: str = "MANUAL") -> dict:
+                           target_points: Optional[float] = None, tag: str = "MANUAL", manual: bool = True) -> dict:
         """BUY a chosen option contract now, then manage it exactly like an automated trade
         (protective SL order, trailing/locks, time stop, square-off, daily limits).
 
@@ -875,7 +924,7 @@ class Engine:
             return {"ok": False, "error": "stop (premium points) must be > 0"}
         if self.phase != "IDLE" or self.pos is not None:
             return {"ok": False, "error": "another trade is open or in progress"}
-        ok, why = self.risk.can_enter(now, "NIFTY", "BUY" if opt_type == "CE" else "SELL", manual=True)
+        ok, why = self.risk.can_enter(now, "NIFTY", "BUY" if opt_type == "CE" else "SELL", manual=manual)
         if not ok:
             return {"ok": False, "error": why}
         if not getattr(self.feed, "connected", True):
@@ -1003,7 +1052,7 @@ class Engine:
             if df.empty and not t:
                 continue
             ltp = t.ltp if t else float(df["close"].iloc[-1])
-            days = sorted(set(df.index.date))
+            days = sorted(set(df.index.date)) if not df.empty else []   # ticks but no candles yet
             # the exchange's official close (what Kite shows) – the last 1-minute candle of yesterday
             # differs because NSE sets the index close from closing-session prices, not the 15:29 bar
             prev_close = self.hub.prev_close.get(sym)
@@ -1011,7 +1060,7 @@ class Engine:
                 prev_close = float(df[df.index.date == days[-2]]["close"].iloc[-1]) if len(days) >= 2 else ltp
             out[sym] = {"ltp": round(ltp, 2), "change": round(ltp - prev_close, 2),
                         "change_pct": round((ltp / prev_close - 1) * 100, 2),
-                        "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()]}
+                        "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()] if not df.empty else []}
         return out
 
     def state(self) -> dict:
@@ -1065,5 +1114,10 @@ class Engine:
             "signals": list(self.signals)[:20], "trades_today": [t.as_dict() for t in today],
             "day_net": round(sum(t.net_pnl for t in today), 2), "day_charges": round(sum(t.charges for t in today), 2),
             "performance": self._perf_cache, "note": self.note,
+            "momentum": {"enabled": self.s.momentum_enabled, "only": self.s.momentum_only,
+                         "rule": f"{self.s.burst_points:g} pts in {self.s.burst_window_sec:g}s",
+                         "target": self.s.momentum_target_points, "stop": self.s.momentum_stop_points,
+                         "lots": self.s.momentum_lots, "bursts_today": self.momo.bursts_today,
+                         "recent": list(self.momo_recent)[:10]},
             "live_problems": self.s.live_readiness_problems(),
         }

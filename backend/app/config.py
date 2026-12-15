@@ -120,6 +120,22 @@ class Settings(BaseModel):
     winner_cap_r: float = 4.0              # with let_winners_run, still take profit at +4R
     min_stop_update_sec: float = 2.0       # don't modify the broker stop more often than this
 
+    # ---------------- Momentum burst trading (tick level)
+    momentum_enabled: bool = False         # trade sudden NIFTY bursts automatically (with auto-trading started)
+    momentum_only: bool = False            # True: the candle strategies (A–L) do not trade at all
+    burst_points: float = 12.0             # NIFTY points ...
+    burst_window_sec: float = 30.0         # ... within this many seconds
+    burst_recent_sec: float = 10.0         # and at least BURST_RECENT_FRACTION of it in the last N seconds
+    burst_recent_fraction: float = 0.5
+    burst_min_ticks: int = 8               # need enough ticks in the window to trust the move
+    momentum_lots: int = 2
+    momentum_target_points: float = 8.0    # option premium points above the fill
+    momentum_stop_points: float = 6.0      # resting broker stop below the fill
+    momentum_max_hold_sec: int = 120       # momentum that stalls usually reverses: exit after this long
+    momentum_strike: str = "ATM"
+    momentum_start: time = time(9, 17)     # skip the opening auction noise
+    momentum_last_entry: time = time(14, 45)
+
     # ---------------- Quick Scalp (manual one-tap trades)
     max_manual_trades_per_day: int = 3     # manual trades have their own count (auto keeps MAX_TRADES_PER_DAY)
     scalp_lots: int = 2

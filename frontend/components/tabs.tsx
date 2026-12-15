@@ -31,6 +31,8 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
 
       <QuickScalpCard s={s} act={act} />
 
+      {s.momentum?.enabled && <MomentumCard s={s} />}
+
       <MarketCard s={s} />
 
       <Card title="Today">
@@ -38,11 +40,11 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
         <div className="mt-1 text-xs text-mute">net after {inr(s.day_charges)} charges</div>
         <div className="mt-4">
           <div className="mb-1 flex justify-between text-xs text-mute">
-            <span>Trades</span><span>{r.completed_trades} / {s.limits.max_trades} max</span>
+            <span>Trades</span><span>{r.completed_trades}{s.limits.max_trades <= 10 ? ` / ${s.limits.max_trades} max` : " (no limit in paper)"}</span>
           </div>
           <div className="flex gap-1">
-            {Array.from({ length: s.limits.max_trades }).map((_, i) => {
-              const t = s.trades_today[i];
+            {Array.from({ length: Math.min(10, Math.max(s.limits.max_trades <= 10 ? s.limits.max_trades : s.trades_today.length, 1)) }).map((_, i) => {
+              const t = s.trades_today[s.limits.max_trades <= 10 ? i : Math.max(0, s.trades_today.length - 10) + i];
               return <div key={i} className={`h-2 flex-1 rounded-full ${!t ? "bg-line" : t.net_pnl > 0 ? "bg-up" : "bg-down"}`} />;
             })}
           </div>
@@ -67,6 +69,33 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
 
       {!s.position && s.phase === "IDLE" && <ManualEntryCard s={s} act={act} />}
     </div>
+  );
+}
+
+// ======================================================================= MOMENTUM
+function MomentumCard({ s }: { s: State }) {
+  const m = s.momentum!;
+  return (
+    <Card title="Momentum bursts" right={<Badge tone={s.running ? "up" : "warn"}>{s.running ? "watching" : "auto off"}</Badge>}>
+      <p className="text-xs text-mute">
+        Buys CE on a sudden rise, PE on a sudden fall: NIFTY {m.rule}, speeding up · {m.lots} lots · +{m.target} / −{m.stop} pts
+        {m.only ? " · candle strategies off" : ""}
+      </p>
+      <div className="mt-2 text-sm">Bursts today: <span className="font-mono">{m.bursts_today}</span></div>
+      {m.recent.length > 0 && (
+        <div className="mt-2 divide-y divide-line">
+          {m.recent.slice(0, 6).map((b, i) => (
+            <div key={i} className="flex justify-between py-1.5 text-xs">
+              <span className={b.direction === "UP" ? "text-up" : "text-down"}>
+                {b.time.slice(11, 19)} {b.direction === "UP" ? "▲" : "▼"} {b.points > 0 ? "+" : ""}{b.points} in {b.seconds}s
+              </span>
+              <span className="text-mute">{b.action}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {!s.running && <p className="mt-2 text-xs text-warn">Press Start (Engine card) so bursts are traded.</p>}
+    </Card>
   );
 }
 
