@@ -120,6 +120,13 @@ class Settings(BaseModel):
     winner_cap_r: float = 4.0              # with let_winners_run, still take profit at +4R
     min_stop_update_sec: float = 2.0       # don't modify the broker stop more often than this
 
+    # ---------------- Quick Scalp (manual one-tap trades)
+    max_manual_trades_per_day: int = 3     # manual trades have their own count (auto keeps MAX_TRADES_PER_DAY)
+    scalp_lots: int = 2
+    scalp_target_points: float = 8.0       # premium points above the fill
+    scalp_stop_points: float = 6.0         # premium points below the fill (resting broker stop)
+    scalp_strike: str = "ATM"              # ATM | ITM1 | OTM1
+
     # ---------------- noise-proof stops & profit locks (all OFF by default) ----------------
     stop_points: float = 0.0               # >0: fixed premium stop this many points below the entry
     target_points: float = 0.0             # >0: fixed premium target this many points above the entry

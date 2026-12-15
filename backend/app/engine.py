@@ -447,7 +447,9 @@ class Engine:
     async def _enter(self, plan: TradePlan, now: datetime) -> None:
         sig, s = plan.signal, self.s
         tick = s.tick_size
-        intent = f"{plan.opt_type}{int(plan.strike)}{sig.bar_time:%H%M}{sig.strategy}"
+        # manual / one-tap trades may repeat within a minute: their key includes seconds
+        stamp = f"{sig.bar_time:%H%M%S}" if sig.strategy in ("MANUAL", "SCALP") else f"{sig.bar_time:%H%M}"
+        intent = f"{plan.opt_type}{int(plan.strike)}{stamp}{sig.strategy}"
         key = f"{now:%Y%m%d}:{intent}"
         async with self.lock:
             if self.store.intent_exists(key):
@@ -502,7 +504,10 @@ class Engine:
             slip = s.slippage_ticks_per_side * tick
             stop = round(entry - (plan.entry_est - plan.stop), 2)        # keep planned premium distance
             hard = round(entry - (plan.entry_est - plan.hard_stop), 2) if plan.hard_stop else stop
-            target = compute_target(entry, stop, qty, plan.lot_size, s)
+            if sig.strategy in ("MANUAL", "SCALP") and plan.target > plan.entry_est:
+                target = round(entry + (plan.target - plan.entry_est), 2)   # keep the user's chosen distance
+            else:
+                target = compute_target(entry, stop, qty, plan.lot_size, s)
             be = breakeven_price(entry, qty, s)
             lots_now = max(1, qty // max(1, plan.lot_size))
             split = round(entry + s.split_at_points, 2) if (s.split_at_points > 0 and lots_now >= 2) else None
@@ -789,7 +794,8 @@ class Engine:
                           avg, reason, round((avg - p.entry_price) * q, 2), round(ch.total, 2),
                           round(net, 2), p.extra.get("initial_stop", p.stop), p.target, self.mode)
         self.store.add_trade(rec)
-        self.risk.on_trade_closed(now, net, "NIFTY", p.extra.get("direction", "BUY"), reason)
+        self.risk.on_trade_closed(now, net, "NIFTY", p.extra.get("direction", "BUY"), reason,
+                                  manual=p.strategy in ("MANUAL", "SCALP"))
         self.event("INFO", f"SOLD {p.symbol} @ {avg} ({reason}) net ₹{net:.2f} after ₹{ch.total:.2f} charges")
         self.pos = None
         self.phase = "IDLE"
@@ -831,8 +837,26 @@ class Engine:
         self.risk.st.manual_pause = False
         self.event("INFO", "resumed")
 
+    async def quick_scalp(self, opt_type: str, lots: Optional[int] = None, target_points: Optional[float] = None,
+                          stop_points: Optional[float] = None) -> dict:
+        """One-tap scalp: nearest weekly expiry, strike from SCALP_STRIKE around the live NIFTY price,
+        fixed premium target and stop in points. Counted as a manual trade."""
+        s = self.s
+        spot = self._spot()
+        if not spot:
+            return {"ok": False, "error": "no NIFTY price yet"}
+        opt_type = (opt_type or "").upper()
+        if opt_type not in ("CE", "PE"):
+            return {"ok": False, "error": "option type must be CE or PE"}
+        side = Side.BUY if opt_type == "CE" else Side.SELL
+        strike = pick_strike(spot, side, s.strike_step, s.scalp_strike)
+        return await self.manual_entry(strike, opt_type, int(lots or s.scalp_lots),
+                                       float(stop_points or s.scalp_stop_points),
+                                       target_points=float(target_points or s.scalp_target_points), tag="SCALP")
+
     async def manual_entry(self, strike: float, opt_type: str, lots: int, stop_points: float,
-                           expiry: Optional[date] = None, nifty_stop: Optional[float] = None) -> dict:
+                           expiry: Optional[date] = None, nifty_stop: Optional[float] = None,
+                           target_points: Optional[float] = None, tag: str = "MANUAL") -> dict:
         """BUY a chosen option contract now, then manage it exactly like an automated trade
         (protective SL order, trailing/locks, time stop, square-off, daily limits).
 
@@ -851,7 +875,7 @@ class Engine:
             return {"ok": False, "error": "stop (premium points) must be > 0"}
         if self.phase != "IDLE" or self.pos is not None:
             return {"ok": False, "error": "another trade is open or in progress"}
-        ok, why = self.risk.can_enter(now, "NIFTY", "BUY" if opt_type == "CE" else "SELL")
+        ok, why = self.risk.can_enter(now, "NIFTY", "BUY" if opt_type == "CE" else "SELL", manual=True)
         if not ok:
             return {"ok": False, "error": why}
         if not getattr(self.feed, "connected", True):
@@ -900,14 +924,16 @@ class Engine:
             return {"ok": False, "error": f"NIFTY stop {nifty_stop} is already broken (spot {spot})"}
         # no NIFTY stop given: park the invalidation level where it can never trigger
         und_stop = nifty_stop if nifty_stop is not None else (0.0 if side is Side.BUY else 1e9)
-        target = compute_target(entry, stop, qty, lot, s)
+        target = (round_tick(entry + target_points, tick) if target_points and target_points > 0
+                  else compute_target(entry, stop, qty, lot, s))
         reward, ch = net_pnl(entry, target, qty, slip, s.brokerage_per_order)
-        reason = f"manual {int(strike)} {opt_type}, {lots} lot(s), stop {stop_points:g} pts"
-        sig = Signal("NIFTY", "MANUAL", side, spot, und_stop, 0.0, 0.0, reason, now.replace(second=0, microsecond=0))
+        reason = (f"{tag.lower()} {int(strike)} {opt_type}, {lots} lot(s), stop {stop_points:g} pts"
+                  + (f", target {target_points:g} pts" if target_points else ""))
+        sig = Signal("NIFTY", tag, side, spot, und_stop, 0.0, 0.0, reason, now.replace(microsecond=0))
         plan = TradePlan(signal=sig, qty=qty, entry_est=entry, stop=stop, target=target, est_charges=ch.total,
                          est_risk=risk, est_reward=reward, symbol=c.tradingsymbol, lots=lots, lot_size=lot,
                          underlying_stop=und_stop, opt_type=opt_type, strike=c.strike, expiry=c.expiry)
-        self._log_signal(now, "NIFTY", "MANUAL", side.value, "accepted", [], reason,
+        self._log_signal(now, "NIFTY", tag, side.value, "accepted", [], reason,
                          {"option": c.tradingsymbol, "lots": lots, "qty": qty, "entry": entry, "stop": stop,
                           "target": target, "risk": round(risk, 2)})
         await self._enter(plan, now)

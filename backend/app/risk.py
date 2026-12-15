@@ -24,7 +24,8 @@ from .config import Settings
 @dataclass
 class RiskState:
     day: Optional[date] = None
-    completed_trades: int = 0
+    completed_trades: int = 0        # automated trades
+    manual_trades: int = 0           # one-tap / manual trades (own daily limit)
     realized_net: float = 0.0
     consecutive_losses: int = 0
     cooldown_until: Optional[datetime] = None
@@ -48,16 +49,29 @@ class RiskManager:
         if self.st.day != d:
             self.st = RiskState(day=d)
 
-    def can_enter(self, now: datetime, symbol: str = "", side: str = "") -> tuple[bool, str]:
+    def can_enter(self, now: datetime, symbol: str = "", side: str = "", manual: bool = False) -> tuple[bool, str]:
+        """``manual`` = a one-tap trade by the user: own daily count, no cooldown / re-entry block and not
+        affected by 'pause' (which only stops the automation). Halts, loss/profit limits, the entry window,
+        order-rate limits and one-position-at-a-time still apply."""
         self.new_day(now.date())   # must run before reading self.st
         s, st = self.s, self.st
         t = now.time()
         if st.halted_reason:
             return False, f"halted: {st.halted_reason}"
-        if st.manual_pause:
-            return False, "paused"
         if st.position_open:
             return False, "position already open"
+        if manual:
+            if st.manual_trades >= s.max_manual_trades_per_day:
+                return False, f"manual trade limit ({s.max_manual_trades_per_day}/day) reached"
+            if t < s.trading_start or t > s.last_entry:
+                return False, "outside entry window"
+            if st.order_attempts >= s.max_order_attempts_per_day:
+                return False, "order attempt limit reached"
+            if st.last_order_attempt and (now - st.last_order_attempt).total_seconds() < s.min_seconds_between_orders:
+                return False, "order rate limit"
+            return True, ""
+        if st.manual_pause:
+            return False, "paused"
         if st.completed_trades >= s.max_trades_per_day:
             return False, "daily trade limit reached"
         if t < s.trading_start or t > s.last_entry:
@@ -86,15 +100,24 @@ class RiskManager:
     def on_entry_failed(self) -> None:
         self.st.position_open = False  # an unfilled order is not a completed trade
 
-    def on_trade_closed(self, now: datetime, net: float, symbol: str, side: str, reason: str) -> None:
+    def on_trade_closed(self, now: datetime, net: float, symbol: str, side: str, reason: str,
+                        manual: bool = False) -> None:
         if self.st.day is None:
             self.st.day = now.date()
         s, st = self.s, self.st
         st.position_open = False
-        st.completed_trades += 1
         st.realized_net += net
         st.peak_equity = max(st.peak_equity, st.realized_net)
         st.max_drawdown = max(st.max_drawdown, st.peak_equity - st.realized_net)
+        if manual:
+            st.manual_trades += 1
+            # money limits apply to everything; streak / cooldown rules are for the automation only
+            if s.max_daily_loss is not None and st.realized_net <= -abs(s.max_daily_loss):
+                st.halted_reason = "daily loss limit reached"
+            elif s.daily_profit_limit is not None and st.realized_net >= s.daily_profit_limit:
+                st.halted_reason = "daily profit limit reached"
+            return
+        st.completed_trades += 1
         if net < 0:
             st.consecutive_losses += 1
             st.cooldown_until = now + timedelta(minutes=s.cooldown_minutes_after_loss)
@@ -109,8 +132,7 @@ class RiskManager:
             st.halted_reason = "daily profit limit reached"
         elif st.consecutive_losses >= s.max_consecutive_losses:
             st.halted_reason = f"{st.consecutive_losses} consecutive losses"
-        elif st.completed_trades >= s.max_trades_per_day:
-            st.halted_reason = "daily trade limit reached"
+        # the auto trade limit is checked in can_enter; it must not halt manual trades
 
     def halt(self, reason: str) -> None:
         if not self.st.halted_reason:
@@ -123,6 +145,8 @@ class RiskManager:
             "day": st.day.isoformat() if st.day else None,
             "completed_trades": st.completed_trades,
             "remaining_trades": max(0, self.s.max_trades_per_day - st.completed_trades),
+            "manual_trades": st.manual_trades,
+            "remaining_manual": max(0, self.s.max_manual_trades_per_day - st.manual_trades),
             "realized_net": round(st.realized_net, 2),
             "consecutive_losses": st.consecutive_losses,
             "cooldown_until": cd.isoformat() if cd else None,

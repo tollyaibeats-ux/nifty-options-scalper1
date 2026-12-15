@@ -29,6 +29,8 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
         ))}
       </div>
 
+      <QuickScalpCard s={s} act={act} />
+
       <MarketCard s={s} />
 
       <Card title="Today">
@@ -65,6 +67,132 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
 
       {!s.position && s.phase === "IDLE" && <ManualEntryCard s={s} act={act} />}
     </div>
+  );
+}
+
+// ======================================================================= QUICK SCALP
+type ScalpCfg = { lots: number; target_points: number; stop_points: number; strike: string; max_per_day: number;
+                  max_lots: number; lot_size: number; strike_step: number };
+const SCALP_KEY = "quickScalp.v1";
+
+function Stepper({ label, value, set, step = 1, min = 1, max = 100 }: {
+  label: string; value: number; set: (v: number) => void; step?: number; min?: number; max?: number;
+}) {
+  const b = "h-10 w-10 rounded-xl bg-line text-lg font-semibold active:scale-95";
+  return (
+    <div>
+      <div className="mb-1 text-[11px] text-mute">{label}</div>
+      <div className="flex items-center gap-2">
+        <button className={b} onClick={() => set(Math.max(min, +(value - step).toFixed(1)))}>−</button>
+        <div className="w-10 text-center font-mono text-lg tabular-nums">{value}</div>
+        <button className={b} onClick={() => set(Math.min(max, +(value + step).toFixed(1)))}>+</button>
+      </div>
+    </div>
+  );
+}
+
+function QuickScalpCard({ s, act }: { s: State; act: Act }) {
+  const [cfg, setCfg] = useState<ScalpCfg | null>(null);
+  const [lots, setLots] = useState(2);
+  const [tgt, setTgt] = useState(8);
+  const [stp, setStp] = useState(6);
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState<"" | "CE" | "PE" | "EXIT">("");
+
+  useEffect(() => {
+    api<ScalpCfg>("/api/scalp/config").then((c) => {
+      setCfg(c);
+      let saved: Partial<{ lots: number; tgt: number; stp: number }> = {};
+      try { saved = JSON.parse(localStorage.getItem(SCALP_KEY) || "{}"); } catch { /* private mode */ }
+      setLots(Math.min(c.max_lots, saved.lots ?? c.lots));
+      setTgt(saved.tgt ?? c.target_points);
+      setStp(saved.stp ?? c.stop_points);
+    }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!cfg) return;
+    try { localStorage.setItem(SCALP_KEY, JSON.stringify({ lots, tgt, stp })); } catch { /* ignore */ }
+  }, [cfg, lots, tgt, stp]);
+
+  const p = s.position;
+  const spot = s.indices["NIFTY 50"]?.ltp;
+  const step = cfg?.strike_step ?? 50;
+  const atm = spot ? Math.round(spot / step) * step : null;
+  const qty = lots * (cfg?.lot_size ?? 65);
+  const CH = 90;                                  // rough round-trip charges for 1–3 lots
+  const used = s.risk.manual_trades ?? 0;
+  const maxDay = cfg?.max_per_day ?? 3;
+
+  const buy = async (t: "CE" | "PE") => {
+    if (!armed || busy) return;
+    setBusy(t);
+    await act("/api/scalp", { opt_type: t, lots, target_points: tgt, stop_points: stp });
+    setBusy("");
+  };
+  const exit = async () => {
+    setBusy("EXIT");
+    await act("/api/control/square_off", {});
+    setBusy("");
+  };
+
+  if (p) {
+    const pts = +(p.ltp - p.entry_price).toFixed(2);
+    return (
+      <Card title={`In trade · ${p.strike} ${p.opt_type}`} right={<Badge tone={s.mode === "live" ? "down" : "accent"}>{s.mode.toUpperCase()}</Badge>}>
+        <div className="flex items-end justify-between">
+          <div>
+            <div className={`font-mono text-4xl font-semibold tabular-nums ${pnlColor(pts)}`}>{pts >= 0 ? "+" : ""}{pts} pts</div>
+            <div className={`font-mono text-sm ${pnlColor(p.unrealized_net)}`}>{inr(p.unrealized_net)} net</div>
+          </div>
+          <div className="text-right font-mono text-xs text-mute">
+            <div>entry {p.entry_price}</div><div>now {p.ltp}</div>
+            <div className="text-up">target {p.target}</div><div className="text-down">stop {p.stop}</div>
+          </div>
+        </div>
+        <div className="mt-4"><Btn big tone="down" disabled={busy === "EXIT"} onClick={exit}>{busy === "EXIT" ? "Exiting…" : "■ EXIT NOW"}</Btn></div>
+        <p className="mt-2 text-center text-[11px] text-mute">{p.qty} qty · stop order is resting at the broker · target exits automatically</p>
+      </Card>
+    );
+  }
+
+  const blocked = s.risk.halted_reason ? `Stopped for today: ${s.risk.halted_reason}` : used >= maxDay ? `Manual limit reached (${maxDay}/day)` : "";
+  return (
+    <Card title="Quick scalp" right={<Badge tone={s.mode === "live" ? "down" : "accent"}>{s.mode.toUpperCase()} · {used}/{maxDay}</Badge>}>
+      <div className="mb-3 flex items-center justify-between text-xs text-mute">
+        <span>NIFTY {spot ? spot.toLocaleString("en-IN") : "—"} · {cfg?.strike ?? "ATM"} {atm ?? "—"} · weekly {s.market.expiry ?? ""}</span>
+      </div>
+      <div className="mb-3 grid grid-cols-3 gap-2">
+        {[1, 2, 3].filter((n) => n <= (cfg?.max_lots ?? 3)).map((n) => (
+          <button key={n} onClick={() => setLots(n)}
+            className={`rounded-xl py-2 text-sm font-semibold ${lots === n ? "bg-accent" : "bg-line"}`}>{n} lot{n > 1 ? "s" : ""}</button>
+        ))}
+      </div>
+      <div className="mb-2 flex justify-between">
+        <Stepper label="Target (pts)" value={tgt} set={setTgt} />
+        <Stepper label="Stop (pts)" value={stp} set={setStp} />
+      </div>
+      <p className="mb-3 text-[11px] text-mute">
+        Win ≈ <span className="text-up">{inr(tgt * qty - CH, 0)}</span> · loss ≈ <span className="text-down">{inr(-(stp * qty + CH), 0)}</span> after charges ({qty} qty)
+      </p>
+      <button onClick={() => setArmed(!armed)}
+        className={`mb-3 w-full rounded-xl py-2 text-sm font-semibold ${armed ? "bg-warn text-black" : "bg-line"}`}>
+        {armed ? "● ARMED – one tap places the order" : "○ Tap to arm one-tap buying"}
+      </button>
+      {blocked ? <p className="mb-2 text-center text-xs text-down">{blocked}</p> : null}
+      <div className="grid grid-cols-2 gap-2">
+        <button disabled={!armed || !!busy || !!blocked} onClick={() => buy("CE")}
+          className="rounded-2xl bg-up py-6 text-lg font-bold text-black transition active:scale-[.97] disabled:opacity-30">
+          {busy === "CE" ? "Buying…" : "BUY CE ▲"}
+        </button>
+        <button disabled={!armed || !!busy || !!blocked} onClick={() => buy("PE")}
+          className="rounded-2xl bg-down py-6 text-lg font-bold transition active:scale-[.97] disabled:opacity-30">
+          {busy === "PE" ? "Buying…" : "BUY PE ▼"}
+        </button>
+      </div>
+      <p className="mt-2 text-center text-[11px] text-mute">
+        {s.mode === "live" ? "LIVE: real orders go to Zerodha." : "Paper trade – simulated fill."} Stop order placed at the broker instantly · auto-trading waits while you are in a trade
+      </p>
+    </Card>
   );
 }
 

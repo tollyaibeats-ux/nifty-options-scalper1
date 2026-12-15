@@ -348,7 +348,7 @@ async def test_manual_entry_respects_risk_limits(tmp_path):
     assert not res["ok"] and "max loss" in res["error"]
     res = await e.manual_entry(23000, "PE", lots=1, stop_points=10)
     assert not res["ok"] and "not found" in res["error"]
-    e.pause()
+    e.risk.halt("emergency stop")             # 'pause' only stops the automation; a halt blocks everything
     res = await e.manual_entry(24100, "PE", lots=1, stop_points=10)
-    assert not res["ok"] and res["error"] == "paused"
+    assert not res["ok"] and "halted" in res["error"]
     assert e.pos is None

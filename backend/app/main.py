@@ -292,6 +292,33 @@ class ManualEntryBody(BaseModel):
     nifty_stop: Optional[float] = None  # optional NIFTY level that invalidates the trade
 
 
+class ScalpBody(BaseModel):
+    opt_type: str                             # CE | PE
+    lots: Optional[int] = None                # default SCALP_LOTS
+    target_points: Optional[float] = None     # default SCALP_TARGET_POINTS
+    stop_points: Optional[float] = None       # default SCALP_STOP_POINTS
+
+
+@app.get("/api/scalp/config")
+async def scalp_config(_: str = Depends(require_session)):
+    s = A.engine.s
+    return {"lots": s.scalp_lots, "target_points": s.scalp_target_points, "stop_points": s.scalp_stop_points,
+            "strike": s.scalp_strike, "max_per_day": s.max_manual_trades_per_day, "max_lots": s.max_lots,
+            "lot_size": s.lot_size, "strike_step": s.strike_step}
+
+
+@app.post("/api/scalp")
+async def scalp(body: ScalpBody, _: str = Depends(require_session)):
+    if body.target_points is not None and not (1 <= body.target_points <= 100):
+        raise HTTPException(400, "target must be 1–100 points")
+    if body.stop_points is not None and not (1 <= body.stop_points <= 100):
+        raise HTTPException(400, "stop must be 1–100 points")
+    res = await A.engine.quick_scalp(body.opt_type, body.lots, body.target_points, body.stop_points)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "scalp rejected"))
+    return res
+
+
 @app.post("/api/manual_entry")
 async def manual_entry(body: ManualEntryBody, _: str = Depends(require_session)):
     res = await A.engine.manual_entry(body.strike, body.opt_type, body.lots, body.stop_points,

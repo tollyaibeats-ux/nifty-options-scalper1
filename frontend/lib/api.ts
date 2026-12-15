@@ -35,7 +35,7 @@ export type State = {
   indices: Record<string, { ltp: number; change: number; change_pct: number; spark: number[] }>;
   position: Position | null;
   market: Market;
-  risk: { completed_trades: number; remaining_trades: number; realized_net: number; consecutive_losses: number;
+  risk: { completed_trades: number; remaining_trades: number; manual_trades?: number; remaining_manual?: number; realized_net: number; consecutive_losses: number;
           cooldown_until: string | null; order_attempts: number; halted_reason: string; paused: boolean; max_drawdown: number };
   limits: { max_trades: number; max_daily_loss: number | null; daily_profit_limit: number | null;
             max_loss_per_trade: number | null; max_position_value: number | null; target_mode: string;
