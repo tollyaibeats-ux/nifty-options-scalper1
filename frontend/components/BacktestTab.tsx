@@ -20,7 +20,7 @@ type CompareRow = {
 type Report = {
   available: boolean; generated?: string; synthetic?: boolean; mode?: string; compare?: CompareRow[];
   data?: { source: string; underlying: string; from: string; to: string; trading_days: number; iv: string };
-  settings?: { strategies?: string[]; lots?: number; target_mode: string; target_rr: number; target_amount?: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
+  settings?: { strategies?: string[]; lots?: number; trades_per_day?: number; target_mode: string; target_rr: number; target_amount?: number; regime_filter: boolean; max_loss_per_trade: number; train_days: number; test_days: number };
   premium_model?: string;
   combined?: { metrics: Metrics; equity: Eq; rejections: Record<string, number> };
   strategies?: Record<string, StratRes>;
@@ -117,7 +117,7 @@ function CompareCard({ rep }: { rep: Report }) {
       {rep.synthetic && <p className="mb-3 rounded-lg bg-warn/15 p-2 text-xs text-warn">Simulated prices – pipeline check only.</p>}
       <p className="mb-3 text-xs text-mute">
         {rep.data?.from} → {rep.data?.to} · {rep.data?.trading_days} trading days · strategies {rep.settings?.strategies?.join(", ")} ·
-        {" "}{rep.settings?.lots} lots · 1 trade a day. Each “+” row is the fixed 10/20-point setup plus that one fix.
+        {" "}{rep.settings?.lots} lots · up to {rep.settings?.trades_per_day ?? 1} trade(s) a day. Each “+” row is the fixed 10/20-point setup plus that one fix.
       </p>
       <div className="divide-y divide-line">
         {rows.map((r) => (
@@ -160,6 +160,7 @@ export function BacktestTab() {
   const [regime, setRegime] = useState<"on" | "off">("on");
   const [strats, setStrats] = useState<"active" | "pa" | "all">("active");
   const [kind, setKind] = useState<"normal" | "compare">("normal");
+  const [tpd, setTpd] = useState<number>(1);
   const STRAT_SETS: Record<string, string[] | undefined> = {
     active: undefined,                       // the server's ENABLED_STRATEGIES
     pa: ["K", "L"],                          // price action only
@@ -189,7 +190,7 @@ export function BacktestTab() {
       const st = STRAT_SETS[strats];
       await api("/api/backtest/run", { source, days, ...(rr > 0 ? { target_rr: rr } : {}), regime_filter: regime === "on",
                                        ...(st ? { strategies: st } : {}),
-                                       ...(kind === "compare" ? { compare: true, lots: 2 } : {}) });
+                                       ...(kind === "compare" ? { compare: true, lots: 2, trades_per_day: tpd } : {}) });
       await loadStatus();
     } catch (e) { setErr((e as Error).message); }
   };
@@ -202,8 +203,12 @@ export function BacktestTab() {
         <div className="space-y-4">
           <div>
             <div className="mb-2 text-xs text-mute">Test</div>
-            <Chips value={kind} set={setKind} options={[["normal", "Normal"], ["compare", "Compare stop fixes (2 lots, 1/day)"]]} />
+            <Chips value={kind} set={setKind} options={[["normal", "Normal"], ["compare", "Compare stop fixes (2 lots)"]]} />
           </div>
+          {kind === "compare" && <div>
+            <div className="mb-2 text-xs text-mute">Trades per day</div>
+            <Chips value={tpd} set={setTpd} options={[[1, "1"], [2, "2"], [3, "3"]]} />
+          </div>}
           <div>
             <div className="mb-2 text-xs text-mute">Data</div>
             <Chips value={source} set={setSource} options={[

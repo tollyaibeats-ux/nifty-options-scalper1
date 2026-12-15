@@ -144,3 +144,12 @@ async def test_compare_run_writes_side_by_side_report(tmp_path, monkeypatch):
     for r in rep["compare"]:
         assert "per_month" in r and "trades_list" not in r
     assert (tmp_path / "t.csv").read_text().startswith("variant,")
+
+
+def test_compare_settings_trades_per_day():
+    from app.backtest_job import compare_settings
+    from app.config import Settings
+    s = Settings(max_position_value=36000, max_loss_per_trade=1500, max_daily_loss=3000, daily_profit_limit=6000)
+    assert compare_settings(s).max_trades_per_day == 1
+    assert compare_settings(s, 2, 3).max_trades_per_day == 3
+    assert compare_settings(s, 2, 9).max_trades_per_day == 3

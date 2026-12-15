@@ -207,11 +207,11 @@ VARIANTS: list[tuple[str, str, dict]] = [
 ]
 
 
-def compare_settings(s: Settings, lots: int = 2) -> Settings:
-    """Common ground for the comparison: 1 trade a day, fixed lots, and a loss cap that lets every variant
+def compare_settings(s: Settings, lots: int = 2, trades_per_day: int = 1) -> Settings:
+    """Common ground for the comparison: N trades a day (default 1), fixed lots, and a loss cap that lets every variant
     (including the 15-point backup stop) use the same number of lots."""
     loss_cap = max(s.max_loss_per_trade or 0, 2300.0 * lots / 2)
-    return s.model_copy(update={"max_trades_per_day": 1, "max_lots": lots, "max_loss_per_trade": loss_cap,
+    return s.model_copy(update={"max_trades_per_day": max(1, min(3, trades_per_day)), "max_lots": lots, "max_loss_per_trade": loss_cap,
                                 "max_position_value": max(s.max_position_value or 0, 200.0 * 65 * lots),
                                 "max_daily_loss": max(s.max_daily_loss or 0, loss_cap * 2),
                                 "daily_profit_limit": max(s.daily_profit_limit or 0, 10_000.0),
@@ -386,7 +386,7 @@ class BacktestJob:
 
     async def _run_compare(self, p, df, vix, src, s, events, source, n_days) -> None:
         """Same data, same signals: current rules vs each stop/exit fix vs all fixes together."""
-        s = compare_settings(s, int(p.get("lots") or 2))
+        s = compare_settings(s, int(p.get("lots") or 2), int(p.get("trades_per_day") or 1))
         workers = max(1, int(os.getenv("BACKTEST_WORKERS", "1")))
         self.ex = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
         loop = asyncio.get_running_loop()
@@ -410,7 +410,7 @@ class BacktestJob:
             "data": {"source": source, "underlying": src, "from": str(df.index[0].date()), "to": str(df.index[-1].date()),
                      "trading_days": n_days, "bars": len(df),
                      "iv": "India VIX" if vix is not None and len(vix) else "fixed 13%"},
-            "settings": {"strategies": s.enabled_strategies, "lots": s.max_lots, "trades_per_day": 1,
+            "settings": {"strategies": s.enabled_strategies, "lots": s.max_lots, "trades_per_day": s.max_trades_per_day,
                          "max_loss_per_trade": s.max_loss_per_trade, "regime_filter": s.regime_filter},
             "premium_model": "Black-Scholes on NIFTY + India VIX as IV + spread & slippage (expired option prices are "
                              "not available from Kite)",
