@@ -39,6 +39,9 @@ class RiskState:
     max_drawdown: float = 0.0
 
 
+MANUAL_STRATEGIES = ("MANUAL", "SCALP")      # user-placed trades: own daily count, no streak/cooldown rules
+
+
 class RiskManager:
     def __init__(self, settings: Settings):
         self.s = settings
@@ -133,6 +136,18 @@ class RiskManager:
         elif st.consecutive_losses >= s.max_consecutive_losses:
             st.halted_reason = f"{st.consecutive_losses} consecutive losses"
         # the auto trade limit is checked in can_enter; it must not halt manual trades
+
+    def restore(self, d: date, trades: list, halted_reason: str = "", tz=None) -> None:
+        """Rebuild today's counters after a restart from today's closed trades (oldest first), so a
+        restart can never hand out a fresh trade/loss budget. ``halted_reason``: a persisted kill switch."""
+        self.st = RiskState(day=d)
+        for t in sorted(trades, key=lambda x: x.exit_time.replace(tzinfo=None)):
+            manual = t.strategy in MANUAL_STRATEGIES
+            side = "BUY" if t.side == "CE" else "SELL"
+            ts = t.exit_time if (t.exit_time.tzinfo or tz is None) else t.exit_time.replace(tzinfo=tz)  # DB drops tz
+            self.on_trade_closed(ts, t.net_pnl, "NIFTY", side, t.exit_reason, manual=manual)
+        if halted_reason:
+            self.st.halted_reason = halted_reason
 
     def halt(self, reason: str) -> None:
         if not self.st.halted_reason:

@@ -299,6 +299,15 @@ class ScalpBody(BaseModel):
     stop_points: Optional[float] = None       # default SCALP_STOP_POINTS
 
 
+@app.get("/api/momentum/journal")
+async def momentum_journal(_: str = Depends(require_session)):
+    """Every momentum / scalp trade with its reasons, MFE/MAE and outcome (JSON lines) – for tuning."""
+    path = Path(A.engine.s.tick_dir).parent / "momentum_journal.jsonl"
+    if not path.exists():
+        raise HTTPException(404, "no momentum trades journaled yet")
+    return FileResponse(path, media_type="application/x-ndjson", filename="momentum_journal.jsonl")
+
+
 @app.get("/api/scalp/config")
 async def scalp_config(_: str = Depends(require_session)):
     s = A.engine.s

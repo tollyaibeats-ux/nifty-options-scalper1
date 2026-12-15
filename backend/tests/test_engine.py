@@ -312,6 +312,9 @@ class _Chain:
     def nearest_expiry(self, d):
         return min(o.expiry for o in self.c if o.expiry >= d)
 
+    def around(self, expiry, spot, step, width):
+        return [o for o in self.c if o.expiry == expiry]
+
 
 def _with_pe_chain(e):
     from app.options import OptionContract

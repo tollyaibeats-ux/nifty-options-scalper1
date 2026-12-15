@@ -43,10 +43,11 @@ export type State = {
             fast_mode: boolean; trail_enabled: boolean; let_winners_run: boolean };
   signals: Signal[]; trades_today: Trade[]; day_net: number; day_charges: number;
   performance: Metrics; note: string; live_problems: string[];
-  momentum?: { enabled: boolean; only: boolean; rule: string; rule2?: string; target: number; stop: number; lots: number;
+  momentum?: { enabled: boolean; only: boolean; rule: string; min_score?: number; max_hold_sec?: number;
+               levels?: { high: number | null; low: number | null; call_wall: number | null; put_wall: number | null } | null; target: number; stop: number; lots: number;
                bursts_today: number;
                recent: { time: string; direction: "UP" | "DOWN"; points: number; seconds: number; action: string;
-                         kind?: "speed" | "breakout"; level?: number | null; why?: string }[] };
+                         kind?: string; level?: number | null; why?: string; score?: number | null; checks?: string[] }[] };
 };
 
 export class ApiError extends Error {

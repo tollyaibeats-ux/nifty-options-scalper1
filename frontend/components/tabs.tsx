@@ -75,27 +75,44 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
 // ======================================================================= MOMENTUM
 function MomentumCard({ s }: { s: State }) {
   const m = s.momentum!;
+  const lv = m.levels;
+  const [open, setOpen] = useState<number | null>(null);
   return (
-    <Card title="Momentum bursts" right={<Badge tone={s.running ? "up" : "warn"}>{s.running ? "watching" : "auto off"}</Badge>}>
+    <Card title="Momentum" right={<Badge tone={s.running ? "up" : "warn"}>{s.running ? "watching" : "auto off"}</Badge>}>
       <p className="text-xs text-mute">
-        Buys CE on a sudden rise, PE on a sudden fall. Rule 1: NIFTY {m.rule}, speeding up.
-        {m.rule2 ? ` Rule 2: higher high / lower low – ${m.rule2}, speeding up.` : ""} · {m.lots} lots · +{m.target} / −{m.stop} pts
-        {m.only ? " · candle strategies off" : ""}
+        Buys CE when NIFTY suddenly speeds up, PE when it suddenly drops – on a fast move, a fresh break of the
+        15-min high/low or an OI wall, or a sharp rejection at an OI wall. Futures and the option price must agree.
+        {" "}{m.lots} lots · +{m.target} / −{m.stop} pts · out within {m.max_hold_sec ?? 40}s{m.only ? " · other strategies off" : ""}
       </p>
-      <div className="mt-2 text-sm">Bursts today: <span className="font-mono">{m.bursts_today}</span></div>
+      {lv && (
+        <p className="mt-2 font-mono text-[11px] text-mute">
+          15-min high {lv.high ?? "—"} · low {lv.low ?? "—"} · call wall {lv.call_wall ?? "—"} · put wall {lv.put_wall ?? "—"}
+        </p>
+      )}
+      <div className="mt-2 text-sm">Signals today: <span className="font-mono">{m.bursts_today}</span></div>
       {m.recent.length > 0 && (
         <div className="mt-2 divide-y divide-line">
-          {m.recent.slice(0, 6).map((b, i) => (
-            <div key={i} className="flex justify-between py-1.5 text-xs">
-              <span className={b.direction === "UP" ? "text-up" : "text-down"}>
-                {b.time.slice(11, 19)} {b.direction === "UP" ? "▲" : "▼"} {b.kind === "breakout" ? (b.direction === "UP" ? `HH > ${b.level} ` : `LL < ${b.level} `) : ""}{b.points > 0 ? "+" : ""}{b.points} in {b.seconds}s
-              </span>
-              <span className="text-mute">{b.action}</span>
-            </div>
+          {m.recent.slice(0, 8).map((b, i) => (
+            <button key={i} className="block w-full py-1.5 text-left text-xs" onClick={() => setOpen(open === i ? null : i)}>
+              <div className="flex justify-between">
+                <span className={b.direction === "UP" ? "text-up" : "text-down"}>
+                  {b.time.slice(11, 19)} {b.direction === "UP" ? "▲" : "▼"} {b.points > 0 ? "+" : ""}{b.points} in {b.seconds}s
+                  {b.score != null ? ` · score ${b.score}` : ""}
+                </span>
+                <span className="text-mute">{b.action}</span>
+              </div>
+              {open === i && (
+                <div className="mt-1 space-y-0.5 text-[11px] text-mute">
+                  <div>{b.why}</div>
+                  {(b.checks ?? []).slice(1).map((c, j) => <div key={j}>· {c}</div>)}
+                </div>
+              )}
+            </button>
           ))}
         </div>
       )}
-      {!s.running && <p className="mt-2 text-xs text-warn">Press Start (Engine card) so bursts are traded.</p>}
+      {!s.running && <p className="mt-2 text-xs text-warn">Press Start (Engine card) so signals are traded.</p>}
+      <a href="/api/momentum/journal" className="mt-3 block text-center text-xs text-accent">Download trade journal</a>
     </Card>
   );
 }

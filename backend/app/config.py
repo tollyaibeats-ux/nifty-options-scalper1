@@ -136,8 +136,17 @@ class Settings(BaseModel):
     momentum_lots: int = 2
     momentum_target_points: float = 8.0    # option premium points above the fill
     momentum_stop_points: float = 6.0      # resting broker stop below the fill
-    momentum_max_hold_sec: int = 120       # momentum that stalls usually reverses: exit after this long
-    momentum_strike: str = "ATM"
+    momentum_max_hold_sec: int = 40        # momentum trades are seconds long; never hold longer than this
+    momentum_strike: str = "AUTO"          # AUTO = 1-ITM if its spread/premium/risk pass, else ATM | ATM | ITM1
+    momentum_use_oi: bool = True           # OI walls as break / rejection levels
+    reject_points: float = 6.0             # wall rejection: falls back this many NIFTY points with speed ...
+    reject_near: float = 3.0               # ... after coming within this many points of the wall
+    momentum_min_score: int = 70           # trigger 40 + futures 20 + option premium 20 + key level 20
+    momentum_opt_confirm_points: float = 2.0   # chosen option must have gained this much ...
+    momentum_opt_window_sec: float = 10.0      # ... over the last N seconds
+    momentum_max_spread_pct: float = 1.5   # skip if the option's bid-ask spread is wider (% of premium)
+    momentum_fade_points: float = 5.0      # exit early if NIFTY gives back this much from its best since entry
+    momentum_on_expiry: bool = False       # no momentum entries on the weekly expiry day
     momentum_start: time = time(9, 17)     # skip the opening auction noise
     momentum_last_entry: time = time(14, 45)
 

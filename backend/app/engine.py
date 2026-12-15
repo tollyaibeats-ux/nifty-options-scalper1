@@ -18,11 +18,13 @@ Principles
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 from dataclasses import replace
 from collections import deque
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Optional
 
 from .backtest import compute_metrics
@@ -35,9 +37,9 @@ from .filters import (OptionQuote, breakeven_price, compute_target, lock_stop, t
 from .indicators import build_features
 from .marketdata import UNDERLYING, MarketHub
 from .models import OrderUpdate, PositionState, Side, Signal, TradePlan, TradeRecord
-from .momentum import MomentumDetector
+from .momentum import Levels, MomentumDetector, PriceWindow
 from .options import option_type_for, pick_strike, round_tick
-from .risk import RiskManager
+from .risk import MANUAL_STRATEGIES, RiskManager
 from .store import Store
 from .tick_recorder import TickRecorder
 from .strategies import GROUPS, NAMES
@@ -76,6 +78,9 @@ class Engine:
         self._logged_keys: set = set()
         self.pending: Optional[dict] = None   # signal waiting for a pullback (PULLBACK_ATR)
         self.momo = MomentumDetector()
+        self.fut_win = PriceWindow(60)               # NIFTY futures – the traded instrument confirms the index
+        self.opt_win: dict[str, PriceWindow] = {}    # option premiums (subscribed strikes around ATM)
+        self._lv_cache: Optional[tuple] = None
         self.momo_recent: deque = deque(maxlen=30)   # bursts seen today (newest first)
 
     # =============================================================== lifecycle
@@ -98,6 +103,7 @@ class Engine:
         if hasattr(self.feed, "order_update_cb"):
             self.feed.order_update_cb = self.on_order_update
         await asyncio.to_thread(self.feed.seed_history, self.hub)
+        self._restore_risk()
         self._refresh_perf()
         self._recenter_chain()
         self._tasks = [asyncio.create_task(self.feed.run(self._on_tick)),
@@ -111,6 +117,17 @@ class Engine:
         for t in self._tasks:
             t.cancel()
 
+    def _restore_risk(self) -> None:
+        """Daily risk counters survive restarts: rebuilt from today's trades + a persisted kill switch."""
+        today = self.now().date()
+        trades = self.store.trades(day=today.isoformat(), mode=self.mode, limit=5000)
+        halted = self.store.get(f"halt:{self.mode}:{today.isoformat()}") or ""
+        self.risk.restore(today, trades, halted, tz=self.now().tzinfo)
+        st = self.risk.st
+        if trades or halted:
+            self.event("INFO", f"restored today's risk state: {st.completed_trades} auto + {st.manual_trades} manual "
+                               f"trades, net ₹{st.realized_net:,.0f}" + (f", halted: {halted}" if halted else ""))
+
     def event(self, level: str, msg: str) -> None:
         log.log(logging.CRITICAL if level == "CRIT" else logging.WARNING if level == "WARN" else logging.INFO, msg)
         try:
@@ -123,6 +140,10 @@ class Engine:
         self.hub.update(tick, vol)
         if tick.symbol == self.s.index_symbol:
             self.momo.add(tick.ts, tick.ltp)
+        elif tick.symbol == UNDERLYING:
+            self.fut_win.add(tick.ts, tick.ltp)
+        elif tick.symbol.startswith("NIFTY") and tick.symbol[-2:] in ("CE", "PE"):
+            self.opt_win.setdefault(tick.symbol, PriceWindow(60)).add(tick.ts, tick.ltp)
         if self.recorder is not None:
             self.recorder.add(tick)
         if isinstance(self.broker, PaperBroker):
@@ -130,6 +151,8 @@ class Engine:
         if self.pos and tick.symbol == self.pos.symbol:
             p = self.pos
             p.ltp = tick.ltp
+            p.extra["mfe"] = max(p.extra.get("mfe", 0.0), tick.ltp - p.entry_price)   # best / worst premium
+            p.extra["mae"] = min(p.extra.get("mae", 0.0), tick.ltp - p.entry_price)   # points while in the trade
             p.unrealized = round(net_pnl(p.entry_price, tick.ltp, p.qty, 0.0, self.s.brokerage_per_order)[0], 2)
 
     def _spot(self) -> Optional[float]:
@@ -589,6 +612,8 @@ class Engine:
             reason = "target"
         elif held >= s.max_hold_minutes * 60 or (p.strategy == "MOMO" and held >= s.momentum_max_hold_sec):
             reason = "time_stop"
+        elif p.strategy == "MOMO" and self._momentum_faded(p):
+            reason = "fade"       # NIFTY gave back too much of the move – momentum is gone
         elif (s.scratch_minutes and held >= s.scratch_minutes * 60
               and max(p.extra.get("peak", p.entry_price), p.ltp) < p.entry_price + s.scratch_points):
             reason = "scratch"    # never got going – get out before the stop
@@ -805,8 +830,9 @@ class Engine:
                           round(net, 2), p.extra.get("initial_stop", p.stop), p.target, self.mode)
         self.store.add_trade(rec)
         self.risk.on_trade_closed(now, net, "NIFTY", p.extra.get("direction", "BUY"), reason,
-                                  manual=p.strategy in ("MANUAL", "SCALP"))
+                                  manual=p.strategy in MANUAL_STRATEGIES)
         self.event("INFO", f"SOLD {p.symbol} @ {avg} ({reason}) net ₹{net:.2f} after ₹{ch.total:.2f} charges")
+        self._journal(p, rec, now)
         self.pos = None
         self.phase = "IDLE"
         self._refresh_perf()
@@ -849,22 +875,32 @@ class Engine:
 
     # =============================================================== momentum bursts
     async def _momentum_tick(self, now: datetime) -> None:
-        """Detect a sudden NIFTY burst on the live ticks and buy WITH it (CE up / PE down)."""
+        """One momentum strategy: spot a trigger on the live NIFTY ticks (fast move, fresh break of a key
+        level, or rejection at an OI wall), confirm it, score it and buy WITH the move (CE up / PE down)."""
         s, m = self.s, self.momo
         m.points, m.window_sec, m.recent_sec = s.burst_points, s.burst_window_sec, s.burst_recent_sec
         m.recent_fraction, m.min_ticks = s.burst_recent_fraction, s.burst_min_ticks
         m.break_points, m.break_window_sec, m.break_recent_sec = s.break_points, s.break_window_sec, s.break_recent_sec
-        hi, lo = self._prev_extremes(now) if s.break_enabled else (None, None)
-        b = m.check(now, hi, lo)
+        m.reject_points, m.reject_near = s.reject_points, s.reject_near
+        b = m.check(now, self._momentum_levels(now))
         if b is None:
             return
-        info = b.as_dict()
         side = Side.BUY if b.direction == "UP" else Side.SELL
         typ = "CE" if side is Side.BUY else "PE"
-        why = f"NIFTY {b.points:+.1f} pts in {b.seconds:.0f}s ({b.recent_points:+.1f} in the last {s.burst_recent_sec:.0f}s)"
-        if b.kind == "breakout":
-            why = (f"{'higher high' if b.direction == 'UP' else 'lower low'}: broke the {s.break_lookback_min}-min "
-                   f"{'high' if b.direction == 'UP' else 'low'} {b.level:.1f} with momentum – " + why)
+        why = b.describe()
+        info = {**b.as_dict(), "why": why, "score": None, "checks": []}
+        self.momo_recent.appendleft(info)
+
+        # an opposite trigger while in a momentum trade = the move is over: get out now
+        p = self.pos
+        if p is not None and p.strategy == "MOMO" and self.phase == "OPEN" and p.extra.get("opt_type") != typ:
+            info["action"] = "exit: opposite momentum"
+            self.event("INFO", f"opposite momentum ({why}) – exiting {p.symbol}")
+            async with self.lock:
+                if self.pos is p:
+                    await self._exit_locked("reverse")
+            return
+
         reasons = []
         if not self.running:
             reasons.append("auto-trading is off")
@@ -874,23 +910,149 @@ class Engine:
             reasons.append("already in a trade")
         elif not (s.momentum_start <= now.time() <= s.momentum_last_entry):
             reasons.append("outside momentum window")
+        elif not s.momentum_on_expiry and self._expiry(now.date()) == now.date():
+            reasons.append("expiry day – momentum entries off")
         else:
             ok, r = self.risk.can_enter(now, "NIFTY", side.value)
             if not ok:
                 reasons.append(r)
-        info["action"] = "skipped: " + reasons[0] if reasons else "buying " + typ
-        self.momo_recent.appendleft(info)
-        info["why"] = why
-        self.event("INFO", f"momentum burst {b.direction}: {why}" + (f" – {reasons[0]}" if reasons else ""))
+        contract = None
+        if not reasons:
+            contract, why_c = self._momentum_contract(b, side, typ, now)
+            if contract is None:
+                reasons.append(why_c)
+        if not reasons:
+            score, checks = self._momentum_score(b, side, contract, now)
+            info["score"], info["checks"] = score, checks
+            if score < s.momentum_min_score:
+                reasons.append(f"score {score} < {s.momentum_min_score}")
+        info["action"] = ("skipped: " + reasons[0]) if reasons else f"buying {int(contract.strike)} {typ}"
+        self.event("INFO", f"momentum {b.direction}: {why}" + (f" – {info['action']}" if reasons else
+                                                                f" – score {info['score']}, {info['action']}"))
         if reasons:
             self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", reasons, why)
             return
-        strike = pick_strike(b.price, side, s.strike_step, s.momentum_strike)
-        res = await self.manual_entry(strike, typ, s.momentum_lots, s.momentum_stop_points,
-                                      target_points=s.momentum_target_points, tag="MOMO", manual=False)
+        res = await self.manual_entry(contract.strike, typ, s.momentum_lots, s.momentum_stop_points,
+                                      target_points=s.momentum_target_points, tag="MOMO", manual=False,
+                                      expiry=contract.expiry)
         if not res.get("ok"):
             info["action"] = "not filled: " + str(res.get("error", ""))
             self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", [str(res.get("error", ""))], why)
+            return
+        if self.pos is not None:
+            self.pos.extra["momo"] = info
+            self.pos.extra["und_entry"] = self.pos.extra["und_best"] = b.price
+
+    def _momentum_faded(self, p: PositionState) -> bool:
+        """True when NIFTY has given back MOMENTUM_FADE_POINTS from its best level since entry."""
+        if "und_best" not in p.extra:
+            return False
+        t = self.hub.last_tick.get(self.s.index_symbol)
+        if t is None:
+            return False
+        sign = Side(p.extra["direction"]).sign
+        if (t.ltp - p.extra["und_best"]) * sign > 0:
+            p.extra["und_best"] = t.ltp
+        return (p.extra["und_best"] - t.ltp) * sign >= self.s.momentum_fade_points
+
+    def _journal(self, p: PositionState, rec: TradeRecord, now: datetime) -> None:
+        """One JSON line per momentum / scalp trade: why it was taken, how far it went for and against
+        (MFE/MAE in premium points) and how it ended – the raw material for tuning the rules."""
+        if p.strategy not in ("MOMO", "SCALP", "MANUAL"):
+            return
+        try:
+            row = {**rec.as_dict(), "held_sec": round((now - p.entry_time).total_seconds(), 1),
+                   "mfe_pts": round(p.extra.get("mfe", 0.0), 2), "mae_pts": round(p.extra.get("mae", 0.0), 2),
+                   "momentum": p.extra.get("momo"), "und_entry": p.extra.get("und_entry"),
+                   "und_exit": getattr(self.hub.last_tick.get(self.s.index_symbol), "ltp", None)}
+            path = Path(self.s.tick_dir).parent / "momentum_journal.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as f:
+                f.write(json.dumps(row, default=str) + "\n")
+        except Exception as e:                      # never let journaling break trading
+            self.event("WARN", f"journal write failed: {e}")
+
+    def _momentum_levels(self, now: datetime) -> Levels:
+        """Key levels, fixed for the current minute (so a level broken now is judged against where it was)."""
+        minute = now.replace(second=0, microsecond=0)
+        if self._lv_cache and self._lv_cache[0] == minute:
+            return self._lv_cache[1]
+        s = self.s
+        hi, lo = self._prev_extremes(now) if s.break_enabled else (None, None)
+        oi = self.oi_levels() if s.momentum_use_oi else None
+        lv = Levels(hi, lo, oi["resistance"] if oi else None, oi["support"] if oi else None)
+        self._lv_cache = (minute, lv)
+        return lv
+
+    def _quote_ok(self, c, now: datetime) -> tuple[bool, str, float]:
+        s = self.s
+        q = self.hub.last_tick.get(c.tradingsymbol)
+        if q is None:
+            return False, "no quote", 0.0
+        if self.hub.data_age(c.tradingsymbol) > s.max_data_age_sec:
+            return False, "stale quote", 0.0
+        px = q.ltp
+        spread = ((q.ask - q.bid) / px * 100) if (q.ask and q.bid and px) else None
+        if spread is not None and spread > s.momentum_max_spread_pct:
+            return False, f"spread {spread:.1f}% too wide", px
+        if not (s.min_premium <= px <= s.max_premium):
+            return False, f"premium {px:.0f} outside {s.min_premium:.0f}–{s.max_premium:.0f}", px
+        return True, "", px
+
+    def _momentum_contract(self, b, side: Side, typ: str, now: datetime):
+        """AUTO: prefer 1 strike in-the-money (more points per NIFTY point, so the target comes faster)
+        when its spread, premium and risk pass; otherwise at-the-money; otherwise no trade."""
+        s = self.s
+        exp = self._expiry(now.date())
+        if not self.chain or exp is None:
+            return None, "option chain not loaded"
+        choices = {"AUTO": ["ITM1", "ATM"], "ATM": ["ATM"], "ITM1": ["ITM1"]}.get(s.momentum_strike.upper(), ["ATM"])
+        last_err = "no valid contract"
+        for ch in choices:
+            strike = pick_strike(b.price, side, s.strike_step, ch)
+            c = self.chain.contract(exp, float(strike), typ)
+            if c is None:
+                last_err = f"{int(strike)} {typ} not in chain"
+                continue
+            ok, err, px = self._quote_ok(c, now)
+            if not ok:
+                last_err = f"{int(strike)} {typ}: {err}"
+                continue
+            lot = c.lot_size or s.lot_size
+            if px * lot * s.momentum_lots > (s.max_position_value or float("inf")):
+                last_err = f"{int(strike)} {typ}: too expensive for {s.momentum_lots} lots"
+                continue
+            return c, ""
+        return None, last_err
+
+    def _momentum_score(self, b, side: Side, c, now: datetime) -> tuple[int, list[str]]:
+        """0–100: trigger 40 · futures agree 20 · option premium moving 20 · key level / OI 20.
+        Missing data scores half (never blocks on its own); data that DISAGREES scores 0."""
+        s, sign = self.s, side.sign
+        score, checks = 40, [f"trigger: {b.describe()}"]
+        fut = self.fut_win.change(max(b.seconds, 5.0), now)
+        if fut is None:
+            score += 10
+            checks.append("futures: no data")
+        elif fut * sign >= 0.5 * abs(b.points):
+            score += 20
+            checks.append(f"futures agree ({fut:+.1f})")
+        else:
+            checks.append(f"futures do not follow ({fut:+.1f})")
+        w = self.opt_win.get(c.tradingsymbol)
+        opt = w.change(s.momentum_opt_window_sec, now) if w else None
+        if opt is None:
+            score += 10
+            checks.append("option premium: no data")
+        elif opt >= s.momentum_opt_confirm_points:
+            score += 20
+            checks.append(f"{int(c.strike)} {c.opt_type} premium {opt:+.1f} in {s.momentum_opt_window_sec:.0f}s")
+        else:
+            checks.append(f"{int(c.strike)} {c.opt_type} premium not moving ({opt:+.1f})")
+        if b.kind in ("breakout", "reject"):
+            score += 20
+            checks.append(f"key level: {b.level_name} {b.level:.0f}")
+        return score, checks
 
     def _prev_extremes(self, now: datetime) -> tuple[Optional[float], Optional[float]]:
         """Previous high / low for the breakout rule: extremes of the last BREAK_LOOKBACK_MIN closed
@@ -1046,6 +1208,7 @@ class Engine:
     async def emergency_stop(self) -> dict:
         self.running = False
         self.risk.halt("emergency stop")
+        self.store.put(f"halt:{self.mode}:{self.now().date().isoformat()}", "emergency stop")   # survives restarts
         self.event("CRIT", "EMERGENCY STOP pressed")
         return await self.square_off_all("emergency")
 
@@ -1136,8 +1299,9 @@ class Engine:
             "performance": self._perf_cache, "note": self.note,
             "momentum": {"enabled": self.s.momentum_enabled, "only": self.s.momentum_only,
                          "rule": f"{self.s.burst_points:g} pts in {self.s.burst_window_sec:g}s",
-                         "rule2": (f"break of the {self.s.break_lookback_min}-min high/low by {self.s.break_points:g} pts "
-                                   f"in {self.s.break_window_sec:g}s") if self.s.break_enabled else "",
+                         "min_score": self.s.momentum_min_score, "max_hold_sec": self.s.momentum_max_hold_sec,
+                         "levels": (lambda lv: {"high": lv.prev_high, "low": lv.prev_low, "call_wall": lv.call_wall,
+                                                "put_wall": lv.put_wall})(self._lv_cache[1]) if self._lv_cache else None,
                          "target": self.s.momentum_target_points, "stop": self.s.momentum_stop_points,
                          "lots": self.s.momentum_lots, "bursts_today": self.momo.bursts_today,
                          "recent": list(self.momo_recent)[:10]},
