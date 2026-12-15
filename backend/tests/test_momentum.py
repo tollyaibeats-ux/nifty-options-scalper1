@@ -120,3 +120,64 @@ async def test_momentum_only_disables_candle_strategies(tmp_path):
     e.s = e.s.model_copy(update={"momentum_only": True})
     await e._scan(e.now())
     assert "momentum-only" in e.note
+
+
+# ------------------------------------------------------------------ rule 2: higher high / lower low
+
+def _det():
+    return MomentumDetector(points=50, break_points=6, break_window_sec=20, recent_sec=10, recent_fraction=0.5,
+                            min_ticks=8)     # rule 1 effectively off (50 pts) to test rule 2 alone
+
+
+def test_break_of_previous_high_with_momentum():
+    d = _det()
+    prices = [24000 + 0.1 * i for i in range(12)] + [24001.2 + 1.0 * i for i in range(1, 9)]   # 24009.2
+    end = feed(d, prices)
+    b = d.check(end, prev_high=24005, prev_low=23950)
+    assert b and b.kind == "breakout" and b.direction == "UP" and b.level == 24005
+
+
+def test_break_of_previous_low_with_momentum():
+    d = _det()
+    prices = [24000 - 0.1 * i for i in range(12)] + [23998.8 - 1.0 * i for i in range(1, 9)]
+    b = d.check(feed(d, prices), prev_high=24050, prev_low=23995)
+    assert b and b.kind == "breakout" and b.direction == "DOWN"
+
+
+def test_no_break_without_momentum_or_level():
+    d = _det()
+    prices = [24000 + 0.3 * i for i in range(30)]           # drifts through 24005 slowly
+    assert d.check(feed(d, prices), prev_high=24005, prev_low=23950) is None
+    d2 = _det()
+    prices = [24000 + 0.1 * i for i in range(12)] + [24001.2 + 1.0 * i for i in range(1, 9)]
+    assert d2.check(feed(d2, prices), prev_high=24020, prev_low=23950) is None      # level not reached
+    d3 = _det()
+    assert d3.check(feed(d3, prices)) is None                                       # no levels given
+
+
+def test_old_break_is_not_a_fresh_break():
+    d = _det()
+    prices = [24010 + 0.1 * i for i in range(12)] + [24011.2 + 1.0 * i for i in range(1, 9)]
+    assert d.check(feed(d, prices), prev_high=24005, prev_low=23950) is None        # already above level
+
+
+@pytest.mark.asyncio
+async def test_engine_uses_previous_15min_high(tmp_path):
+    e, feed_, broker = make(tmp_path)
+    e.s = e.s.model_copy(update={"momentum_enabled": True, "momentum_only": True, "momentum_lots": 1,
+                                 "burst_points": 50, "break_points": 6})
+    e.risk.s = e.s
+    ce = _chain(e)
+    e.hub.bars[e.s.index_symbol] = [dict(ts=T0 - timedelta(minutes=15 - i), open=23995, high=24005, low=23990,
+                                         close=24000, volume=0) for i in range(15)]
+    assert e._prev_extremes(T0) == (24005, 23990)
+    tick(e, ce, 150.0)
+    prices = [24000 + 0.1 * i for i in range(12)] + [24001.2 + 1.0 * i for i in range(1, 9)]
+    for i, p in enumerate(prices):
+        e.feed.clock.t = T0 + timedelta(seconds=i)
+        e._on_tick(Tick(e.s.index_symbol, p, 0, e.now()), 0)
+    task = asyncio.create_task(feed_ticks(e, ce, [150.0] * 5))
+    await e._momentum_tick(e.now())
+    await task
+    rec = e.state()["momentum"]["recent"][0]
+    assert rec["kind"] == "breakout" and "higher high" in rec["why"] and e.pos is not None

@@ -78,7 +78,8 @@ function MomentumCard({ s }: { s: State }) {
   return (
     <Card title="Momentum bursts" right={<Badge tone={s.running ? "up" : "warn"}>{s.running ? "watching" : "auto off"}</Badge>}>
       <p className="text-xs text-mute">
-        Buys CE on a sudden rise, PE on a sudden fall: NIFTY {m.rule}, speeding up · {m.lots} lots · +{m.target} / −{m.stop} pts
+        Buys CE on a sudden rise, PE on a sudden fall. Rule 1: NIFTY {m.rule}, speeding up.
+        {m.rule2 ? ` Rule 2: higher high / lower low – ${m.rule2}, speeding up.` : ""} · {m.lots} lots · +{m.target} / −{m.stop} pts
         {m.only ? " · candle strategies off" : ""}
       </p>
       <div className="mt-2 text-sm">Bursts today: <span className="font-mono">{m.bursts_today}</span></div>
@@ -87,7 +88,7 @@ function MomentumCard({ s }: { s: State }) {
           {m.recent.slice(0, 6).map((b, i) => (
             <div key={i} className="flex justify-between py-1.5 text-xs">
               <span className={b.direction === "UP" ? "text-up" : "text-down"}>
-                {b.time.slice(11, 19)} {b.direction === "UP" ? "▲" : "▼"} {b.points > 0 ? "+" : ""}{b.points} in {b.seconds}s
+                {b.time.slice(11, 19)} {b.direction === "UP" ? "▲" : "▼"} {b.kind === "breakout" ? (b.direction === "UP" ? `HH > ${b.level} ` : `LL < ${b.level} `) : ""}{b.points > 0 ? "+" : ""}{b.points} in {b.seconds}s
               </span>
               <span className="text-mute">{b.action}</span>
             </div>

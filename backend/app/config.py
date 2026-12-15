@@ -128,6 +128,11 @@ class Settings(BaseModel):
     burst_recent_sec: float = 10.0         # and at least BURST_RECENT_FRACTION of it in the last N seconds
     burst_recent_fraction: float = 0.5
     burst_min_ticks: int = 8               # need enough ticks in the window to trust the move
+    break_enabled: bool = True             # rule 2: break of the previous high/low WITH momentum
+    break_lookback_min: int = 15           # previous high/low = extreme of the last N closed minutes
+    break_points: float = 6.0              # ... broken by at least this many NIFTY points ...
+    break_window_sec: float = 20.0         # ... within this many seconds (accelerating, still at the extreme)
+    break_recent_sec: float = 7.0          # "accelerating" = ≥ BURST_RECENT_FRACTION of the move in the last N s
     momentum_lots: int = 2
     momentum_target_points: float = 8.0    # option premium points above the fill
     momentum_stop_points: float = 6.0      # resting broker stop below the fill

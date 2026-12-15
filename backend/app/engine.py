@@ -853,13 +853,18 @@ class Engine:
         s, m = self.s, self.momo
         m.points, m.window_sec, m.recent_sec = s.burst_points, s.burst_window_sec, s.burst_recent_sec
         m.recent_fraction, m.min_ticks = s.burst_recent_fraction, s.burst_min_ticks
-        b = m.check(now)
+        m.break_points, m.break_window_sec, m.break_recent_sec = s.break_points, s.break_window_sec, s.break_recent_sec
+        hi, lo = self._prev_extremes(now) if s.break_enabled else (None, None)
+        b = m.check(now, hi, lo)
         if b is None:
             return
         info = b.as_dict()
         side = Side.BUY if b.direction == "UP" else Side.SELL
         typ = "CE" if side is Side.BUY else "PE"
         why = f"NIFTY {b.points:+.1f} pts in {b.seconds:.0f}s ({b.recent_points:+.1f} in the last {s.burst_recent_sec:.0f}s)"
+        if b.kind == "breakout":
+            why = (f"{'higher high' if b.direction == 'UP' else 'lower low'}: broke the {s.break_lookback_min}-min "
+                   f"{'high' if b.direction == 'UP' else 'low'} {b.level:.1f} with momentum – " + why)
         reasons = []
         if not self.running:
             reasons.append("auto-trading is off")
@@ -875,6 +880,7 @@ class Engine:
                 reasons.append(r)
         info["action"] = "skipped: " + reasons[0] if reasons else "buying " + typ
         self.momo_recent.appendleft(info)
+        info["why"] = why
         self.event("INFO", f"momentum burst {b.direction}: {why}" + (f" – {reasons[0]}" if reasons else ""))
         if reasons:
             self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", reasons, why)
@@ -885,6 +891,20 @@ class Engine:
         if not res.get("ok"):
             info["action"] = "not filled: " + str(res.get("error", ""))
             self._log_signal(now, "NIFTY", "MOMO", side.value, "rejected", [str(res.get("error", ""))], why)
+
+    def _prev_extremes(self, now: datetime) -> tuple[Optional[float], Optional[float]]:
+        """Previous high / low for the breakout rule: extremes of the last BREAK_LOOKBACK_MIN closed
+        1-minute NIFTY candles of today (cached per minute)."""
+        minute = now.replace(second=0, microsecond=0)
+        cache = getattr(self, "_extremes_cache", None)
+        if cache and cache[0] == minute:
+            return cache[1], cache[2]
+        bars = [b for b in self.hub.bars.get(self.s.index_symbol, [])
+                if b["ts"].date() == now.date() and b["ts"] < minute][-self.s.break_lookback_min:]
+        hi = max(b["high"] for b in bars) if len(bars) >= 3 else None
+        lo = min(b["low"] for b in bars) if len(bars) >= 3 else None
+        self._extremes_cache = (minute, hi, lo)
+        return hi, lo
 
     async def quick_scalp(self, opt_type: str, lots: Optional[int] = None, target_points: Optional[float] = None,
                           stop_points: Optional[float] = None) -> dict:
@@ -1116,6 +1136,8 @@ class Engine:
             "performance": self._perf_cache, "note": self.note,
             "momentum": {"enabled": self.s.momentum_enabled, "only": self.s.momentum_only,
                          "rule": f"{self.s.burst_points:g} pts in {self.s.burst_window_sec:g}s",
+                         "rule2": (f"break of the {self.s.break_lookback_min}-min high/low by {self.s.break_points:g} pts "
+                                   f"in {self.s.break_window_sec:g}s") if self.s.break_enabled else "",
                          "target": self.s.momentum_target_points, "stop": self.s.momentum_stop_points,
                          "lots": self.s.momentum_lots, "bursts_today": self.momo.bursts_today,
                          "recent": list(self.momo_recent)[:10]},

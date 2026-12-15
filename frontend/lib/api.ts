@@ -43,9 +43,10 @@ export type State = {
             fast_mode: boolean; trail_enabled: boolean; let_winners_run: boolean };
   signals: Signal[]; trades_today: Trade[]; day_net: number; day_charges: number;
   performance: Metrics; note: string; live_problems: string[];
-  momentum?: { enabled: boolean; only: boolean; rule: string; target: number; stop: number; lots: number;
+  momentum?: { enabled: boolean; only: boolean; rule: string; rule2?: string; target: number; stop: number; lots: number;
                bursts_today: number;
-               recent: { time: string; direction: "UP" | "DOWN"; points: number; seconds: number; action: string }[] };
+               recent: { time: string; direction: "UP" | "DOWN"; points: number; seconds: number; action: string;
+                         kind?: "speed" | "breakout"; level?: number | null; why?: string }[] };
 };
 
 export class ApiError extends Error {
