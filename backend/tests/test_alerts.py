@@ -103,3 +103,20 @@ def test_token_validity_rules(client):  # noqa: F811
     assert A.kite_token_valid(at(6, 5)) is False                # expired at 6 AM
     A.store.put("kite_login_at", at(6, 10).isoformat())
     assert A.kite_token_valid(at(14, 0)) is True
+
+
+def test_clear_today_paper_trades(client):  # noqa: F811
+    import app.main as m
+    from app.models import TradeRecord
+    assert client.post("/api/auth/login", json={"password": "pw123456"}).status_code == 200
+    e = m.A.engine
+    now = e.now()
+    for net in (500.0, -300.0):
+        e.store.add_trade(TradeRecord("X", "MOMO", "CE", 65, now, 100, now, 105, "target", 325, 60, net, 94, 108, "paper"))
+    e._restore_risk()
+    assert e.risk.st.completed_trades == 2
+    r = client.post("/api/paper/clear_today", headers=H).json()
+    assert r["ok"] and r["removed"] == 2
+    assert e.store.trades(day=now.date().isoformat()) == [] and e.risk.st.completed_trades == 0
+    with pytest.raises(ValueError):
+        e.store.delete_trades(now.date().isoformat(), "live")

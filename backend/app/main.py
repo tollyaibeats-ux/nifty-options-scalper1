@@ -355,6 +355,14 @@ class ScalpBody(BaseModel):
     stop_points: Optional[float] = None       # default SCALP_STOP_POINTS
 
 
+@app.post("/api/paper/clear_today")
+async def paper_clear_today(_: str = Depends(require_session)):
+    res = A.engine.clear_today()
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "not cleared"))
+    return res
+
+
 @app.get("/api/kite/status")
 async def kite_status(_: str = Depends(require_session)):
     return A.kite_status()

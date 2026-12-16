@@ -56,6 +56,14 @@ class Store:
                                                 net_pnl=t.net_pnl, stop=t.stop, target=t.target, mode=t.mode))
             return r.inserted_primary_key[0]
 
+    def delete_trades(self, day: str, mode: str) -> int:
+        """Remove one day's trades of one mode (used to wipe PAPER practice trades). Never touches live."""
+        if mode == "live":
+            raise ValueError("live trade history is never deleted")
+        from sqlalchemy import delete
+        with self.engine.begin() as c:
+            return c.execute(delete(trades).where(trades.c.day == day, trades.c.mode == mode)).rowcount
+
     def trades(self, day: Optional[str] = None, mode: Optional[str] = None, limit: int = 500) -> list[TradeRecord]:
         q = select(trades).order_by(trades.c.id.desc()).limit(limit)
         if day:

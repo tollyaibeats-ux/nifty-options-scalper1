@@ -580,6 +580,12 @@ export function SettingsTab({ s, act, logout }: { s: State; act: Act; logout: ()
         </div>
         <p className="mt-3 text-[11px] text-mute">Change these in the server’s .env – not from the phone – so a stolen session can’t raise them.</p>
       </Card>
+      {s.mode === "paper" && (
+        <Card title="Practice trades">
+          <HoldButton label="HOLD TO CLEAR TODAY'S PAPER TRADES" onConfirm={() => act("/api/paper/clear_today", {})} />
+          <p className="mt-2 text-[11px] text-mute">Removes today's paper trades (e.g. made on simulated prices) and resets today's trade count and P&L. Live history is never touched.</p>
+        </Card>
+      )}
       <Btn tone="accent" onClick={() => window.location.reload()}>⟳ Reload app</Btn>
       <Btn tone="mute" onClick={logout}>Log out</Btn>
       {err && !liveSheet && <p className="whitespace-pre-line text-xs text-down">{err}</p>}

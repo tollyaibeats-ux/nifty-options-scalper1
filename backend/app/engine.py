@@ -1205,6 +1205,25 @@ class Engine:
         remaining = await self._call(self.broker.net_positions)
         return {"ok": not remaining, "remaining": remaining}
 
+    def clear_today(self) -> dict:
+        """Wipe today's PAPER trades (e.g. practice on simulated prices) and reset today's counters."""
+        if self.mode != "paper":
+            return {"ok": False, "error": "only paper trades can be cleared"}
+        if self.pos is not None or self.phase != "IDLE":
+            return {"ok": False, "error": "close the open trade first"}
+        today = self.now().date().isoformat()
+        n = self.store.delete_trades(today, "paper")
+        path = Path(self.s.tick_dir).parent / "momentum_journal.jsonl"
+        if path.exists():
+            keep = [ln for ln in path.read_text().splitlines()
+                    if not (f'"exit_time": "{today}' in ln and '"mode": "paper"' in ln)]
+            path.write_text("".join(x + "\n" for x in keep))
+        self._restore_risk()
+        self._refresh_perf()
+        self.momo_recent.clear()
+        self.event("WARN", f"cleared {n} paper trade(s) from today")
+        return {"ok": True, "removed": n}
+
     async def emergency_stop(self) -> dict:
         self.running = False
         self.risk.halt("emergency stop")
