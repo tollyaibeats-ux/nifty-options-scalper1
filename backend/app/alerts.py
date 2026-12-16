@@ -30,7 +30,7 @@ def last_kite_reset(now: datetime) -> datetime:
 
 
 class Push:
-    def __init__(self, store, vault, contact: str = "mailto:admin@localhost"):
+    def __init__(self, store, vault, contact: str = "mailto:alerts@example.com"):
         self.store, self.vault, self.contact = store, vault, contact
         self._vapid = None
 

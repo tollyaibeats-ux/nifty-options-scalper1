@@ -51,7 +51,11 @@ class App:
         self.api_secret = os.getenv("KITE_API_SECRET", "")
         self.engine: Optional[Engine] = None
         self.backtest = BacktestJob(self.s)
-        self.push = Push(self.store, self.vault)
+        # Apple's push service rejects VAPID "sub" claims like mailto:…@localhost (403 BadJwtToken):
+        # use the app's public https address
+        dom = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        contact = os.getenv("PUSH_CONTACT", "").strip() or (f"https://{dom}" if dom else "mailto:alerts@example.com")
+        self.push = Push(self.store, self.vault, contact)
         data_root = Path(self.s.tick_dir).parent
         self.history = PaperHistory(self.store, data_root / "paper_history", data_root / "momentum_journal.jsonl")
         self._hist_task = None
@@ -436,9 +440,11 @@ async def push_subscribe(body: PushSub, _: str = Depends(require_session)):
 
 @app.post("/api/push/test")
 async def push_test(_: str = Depends(require_session)):
+    if not A.push.subs():
+        raise HTTPException(400, "no phone has turned on alerts yet")
     n = await asyncio.to_thread(A.notify, "Test alert", "Alerts are working on this phone.", "test")
     if n == 0:
-        raise HTTPException(400, "no phone has turned on alerts yet")
+        raise HTTPException(502, "the alert could not be delivered – tap Turn on alerts again, then retry")
     return {"ok": True, "devices": n}
 
 
