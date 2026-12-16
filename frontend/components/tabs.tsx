@@ -580,6 +580,7 @@ export function SettingsTab({ s, act, logout }: { s: State; act: Act; logout: ()
         </div>
         <p className="mt-3 text-[11px] text-mute">Change these in the server’s .env – not from the phone – so a stolen session can’t raise them.</p>
       </Card>
+      <Btn tone="accent" onClick={() => window.location.reload()}>⟳ Reload app</Btn>
       <Btn tone="mute" onClick={logout}>Log out</Btn>
       {err && !liveSheet && <p className="whitespace-pre-line text-xs text-down">{err}</p>}
 
