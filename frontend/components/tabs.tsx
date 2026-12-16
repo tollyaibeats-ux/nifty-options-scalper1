@@ -464,6 +464,68 @@ export function StatsTab({ s }: { s: State }) {
 }
 
 // ======================================================================= SETTINGS
+const KITE_LABEL: Record<string, [string, "up" | "down" | "warn" | "mute"]> = {
+  connected: ["CONNECTED", "up"], disconnected: ["PRICES DOWN", "down"], expired: ["EXPIRED", "down"],
+  not_logged_in: ["NOT LOGGED IN", "warn"], not_configured: ["NOT SET UP", "mute"],
+};
+const fmtTime = (iso: string | null) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+const b64ToBytes = (b64: string) => {
+  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+};
+
+function ZerodhaCard({ s, connectKite }: { s: State; connectKite: () => void }) {
+  const k = s.kite;
+  const [msg, setMsg] = useState("");
+  const [lbl, tone] = KITE_LABEL[k?.state ?? "not_configured"] ?? ["—", "mute"];
+  const enableAlerts = async () => {
+    setMsg("");
+    try {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+        setMsg("This browser can't show alerts. On iPhone: add the app to your Home Screen (Safari → Share → Add to Home Screen) and open it from the icon, then try again.");
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") { setMsg("Notifications are blocked. Allow them in iPhone Settings → Notifications → (this app)."); return; }
+      const reg = await navigator.serviceWorker.ready;
+      const { key } = await api<{ key: string }>("/api/push/key");
+      const sub = (await reg.pushManager.getSubscription())
+        ?? await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+      await api("/api/push/subscribe", { subscription: sub.toJSON() });
+      setMsg("Alerts are on for this phone ✓");
+    } catch (e) { setMsg((e as Error).message); }
+  };
+  const test = async () => {
+    try { await api("/api/push/test", {}); setMsg("Test alert sent – it should appear in a few seconds."); }
+    catch (e) { setMsg((e as Error).message); }
+  };
+  return (
+    <Card title="Zerodha" right={<Badge tone={tone}>{lbl}</Badge>}>
+      <div className="mb-3 grid grid-cols-2 gap-3">
+        <Stat label="Last logged in" value={fmtTime(k?.logged_in_at ?? null)} />
+        <Stat label="Login valid until" value={k?.token_valid ? fmtTime(k?.expires_at ?? null) : "expired"} />
+        <Stat label="Live prices" value={k?.feed_connected ? "streaming" : s.simulated_data ? "simulated" : "not connected"} />
+        <Stat label="Alert phones" value={k?.alerts_devices ?? 0} />
+      </div>
+      <Btn onClick={connectKite}>Log in to Kite (daily, after 6 AM)</Btn>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        <Btn tone="mute" onClick={enableAlerts}>Turn on alerts</Btn>
+        <Btn tone="mute" onClick={test} disabled={!k?.alerts_devices}>Send test alert</Btn>
+      </div>
+      {msg && <p className="mt-2 text-xs text-accent">{msg}</p>}
+      <p className="mt-2 text-[11px] text-mute">
+        Kite logins expire every day at 6 AM. With alerts on, your phone is notified on weekdays from 8:45 AM if Zerodha
+        isn't logged in, and during market hours if live prices drop for 2+ minutes. After logging in, press Start on Home.
+      </p>
+    </Card>
+  );
+}
+
 export function SettingsTab({ s, act, logout }: { s: State; act: Act; logout: () => void }) {
   const [liveSheet, setLiveSheet] = useState(false);
   const [pw, setPw] = useState("");
@@ -500,13 +562,7 @@ export function SettingsTab({ s, act, logout }: { s: State; act: Act; logout: ()
           </div>
         )}
       </Card>
-      <Card title="Zerodha">
-        <div className="mb-3 flex items-center justify-between text-sm">
-          <span>Market data</span><Badge tone={s.simulated_data ? "warn" : "up"}>{s.simulated_data ? "SIMULATED" : "KITE LIVE"}</Badge>
-        </div>
-        <Btn onClick={connectKite}>Log in to Kite (daily)</Btn>
-        <p className="mt-2 text-[11px] text-mute">Kite access tokens expire every morning. Orders must come from your whitelisted static IP.</p>
-      </Card>
+      <ZerodhaCard s={s} connectKite={connectKite} />
       <Card title="Risk limits (server config)">
         <div className="grid grid-cols-2 gap-3">
           <Stat label="Target" value={L.target_mode === "risk_multiple" ? `${L.target_rr}× risk, net`

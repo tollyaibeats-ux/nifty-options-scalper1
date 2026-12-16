@@ -77,6 +77,14 @@ export default function Page() {
             <span className="font-mono">{s?.clock.slice(11, 19)}</span>
           </div>
         </div>
+        {s?.kite && ["expired", "not_logged_in", "disconnected"].includes(s.kite.state) && (
+          <button onClick={async () => { try { const { url } = await api<{ url: string }>("/api/kite/login"); location.href = url; } catch { /* shown in Settings */ } }}
+            className="mt-2 block w-full rounded-lg bg-down/20 px-3 py-2 text-left text-xs font-semibold text-down">
+            {s.kite.state === "disconnected" ? "⚠ Zerodha live prices disconnected – tap to log in again"
+              : s.kite.state === "expired" ? "⚠ Zerodha login expired (6 AM) – tap to log in"
+              : "⚠ Zerodha not logged in today – tap to log in"}
+          </button>
+        )}
         {s?.simulated_data && (
           <div className="mt-2 rounded-lg bg-warn/15 px-3 py-1.5 text-[11px] text-warn">
             SIMULATED market data (fast clock) – for testing the app only. Log in to Kite for real data.

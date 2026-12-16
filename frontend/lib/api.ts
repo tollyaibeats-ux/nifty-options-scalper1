@@ -43,6 +43,9 @@ export type State = {
             fast_mode: boolean; trail_enabled: boolean; let_winners_run: boolean };
   signals: Signal[]; trades_today: Trade[]; day_net: number; day_charges: number;
   performance: Metrics; note: string; live_problems: string[];
+  kite?: { state: "connected" | "disconnected" | "expired" | "not_logged_in" | "not_configured";
+          logged_in_at: string | null; expires_at: string | null; token_valid: boolean; feed_connected: boolean;
+          simulated_data: boolean; alerts_devices: number };
   momentum?: { enabled: boolean; only: boolean; rule: string; min_score?: number; max_hold_sec?: number;
                levels?: { high: number | null; low: number | null; call_wall: number | null; put_wall: number | null } | null; target: number; stop: number; lots: number;
                bursts_today: number;

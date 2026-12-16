@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .alerts import KiteWatchdog, Push, last_kite_reset
 from .backtest_job import FILES, HISTORY_DIR, REPORT_PATH, TRADES_PATH, BacktestJob
 from .broker.paper import PaperBroker
 from .config import Settings
@@ -49,6 +50,10 @@ class App:
         self.api_secret = os.getenv("KITE_API_SECRET", "")
         self.engine: Optional[Engine] = None
         self.backtest = BacktestJob(self.s)
+        self.push = Push(self.store, self.vault)
+        self.watchdog = KiteWatchdog(self.kite_status, self.notify, lambda: datetime.now(IST),
+                                     repeat_min=int(os.getenv("ALERT_REPEAT_MIN", "30")))
+        self._wd_task = None
         self.kite = None
 
     # ---------------------------------------------------------------- kite
@@ -56,15 +61,56 @@ class App:
         from kiteconnect import KiteConnect
         return KiteConnect(api_key=self.api_key)
 
+    def kite_login_at(self) -> Optional[datetime]:
+        raw = self.store.get("kite_login_at")
+        if raw:
+            try:
+                return datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+        return None
+
+    def kite_token_valid(self, now: Optional[datetime] = None) -> bool:
+        """Kite access tokens expire at ~06:00 IST daily: valid only if obtained after the last 06:00."""
+        now = now or datetime.now(IST)
+        if not self.store.get("kite_access_token"):
+            return False
+        at = self.kite_login_at()
+        if at is None:                               # older logins: only the day was stored
+            return self.store.get("kite_token_day") == now.date().isoformat() and now.time() >= time(6, 0)
+        return at >= last_kite_reset(now)
+
     def kite_token(self) -> Optional[str]:
-        raw = self.store.get("kite_access_token")
-        day = self.store.get("kite_token_day")
-        if not raw or day != datetime.now(IST).date().isoformat():
+        if not self.kite_token_valid():
             return None  # Kite tokens expire daily; force a fresh login each morning
         try:
-            return self.vault.decrypt(raw)
+            return self.vault.decrypt(self.store.get("kite_access_token"))
         except Exception:
             return None
+
+    def kite_status(self) -> dict:
+        """connected | disconnected (valid token, feed down) | expired | not_logged_in | not_configured"""
+        now = datetime.now(IST)
+        at = self.kite_login_at()
+        valid = self.kite_token_valid(now)
+        e = self.engine
+        simulated = bool(e and e.feed.is_simulated)
+        feed_ok = bool(e and not simulated and getattr(e.feed, "connected", False))
+        if self.s.data_source != "kite" or not self.api_key:
+            state = "not_configured"
+        elif not valid:
+            state = "expired" if (at and at < last_kite_reset(now)) or self.store.get("kite_access_token") else "not_logged_in"
+        elif simulated:
+            state = "not_logged_in"                  # token saved but the engine has not switched yet
+        else:
+            state = "connected" if feed_ok else "disconnected"
+        expires = None
+        if at:
+            nxt = at.replace(hour=6, minute=0, second=0, microsecond=0)
+            expires = (nxt if at < nxt else nxt + timedelta(days=1)).isoformat()
+        return {"state": state, "logged_in_at": at.isoformat() if at else None, "expires_at": expires,
+                "token_valid": valid, "feed_connected": feed_ok, "simulated_data": simulated,
+                "alerts_devices": len(self.push.subs())}
 
     def build_engine(self, live: bool = False) -> Engine:
         s = self.s
@@ -87,6 +133,13 @@ class App:
                                  slippage=s.slippage_ticks_per_side * s.tick_size)
         return Engine(s, self.store, feed, broker)
 
+    def notify(self, title: str, body: str, tag: str = "scalper") -> int:
+        n = self.push.send(title, body, tag)
+        log.warning("alert sent to %d device(s): %s – %s", n, title, body)
+        if self.engine:
+            self.engine.event("WARN", f"ALERT: {title} – {body}")
+        return n
+
     async def restart_engine(self, live: bool = False) -> None:
         if self.engine:
             await self.engine.stop()
@@ -102,7 +155,10 @@ async def lifespan(app: FastAPI):
     if not A.pw_hash:
         log.error("set DASHBOARD_PASSWORD (simple PIN) or DASHBOARD_PASSWORD_HASH – the dashboard refuses all logins")
     await A.restart_engine(live=False)  # ALWAYS boot in paper mode
+    A._wd_task = asyncio.create_task(A.watchdog.run())
     yield
+    if A._wd_task:
+        A._wd_task.cancel()
     if A.backtest.running:
         A.backtest.cancel()
     if A.engine:
@@ -167,7 +223,7 @@ async def health():
 
 @app.get("/api/state")
 async def state(_: str = Depends(require_session)):
-    return A.engine.state()
+    return {**A.engine.state(), "kite": A.kite_status()}
 
 
 @app.get("/api/trades")
@@ -258,7 +314,7 @@ async def ws(websocket: WebSocket):
     await websocket.accept()
     try:
         while True:
-            await websocket.send_text(json.dumps(A.engine.state(), default=str))
+            await websocket.send_text(json.dumps({**A.engine.state(), "kite": A.kite_status()}, default=str))
             await asyncio.sleep(1)
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -297,6 +353,37 @@ class ScalpBody(BaseModel):
     lots: Optional[int] = None                # default SCALP_LOTS
     target_points: Optional[float] = None     # default SCALP_TARGET_POINTS
     stop_points: Optional[float] = None       # default SCALP_STOP_POINTS
+
+
+@app.get("/api/kite/status")
+async def kite_status(_: str = Depends(require_session)):
+    return A.kite_status()
+
+
+class PushSub(BaseModel):
+    subscription: dict
+
+
+@app.get("/api/push/key")
+async def push_key(_: str = Depends(require_session)):
+    return {"key": await asyncio.to_thread(A.push.public_key)}
+
+
+@app.post("/api/push/subscribe")
+async def push_subscribe(body: PushSub, _: str = Depends(require_session)):
+    try:
+        n = A.push.subscribe(body.subscription)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "devices": n}
+
+
+@app.post("/api/push/test")
+async def push_test(_: str = Depends(require_session)):
+    n = await asyncio.to_thread(A.notify, "Test alert", "Alerts are working on this phone.", "test")
+    if n == 0:
+        raise HTTPException(400, "no phone has turned on alerts yet")
+    return {"ok": True, "devices": n}
 
 
 @app.get("/api/momentum/journal")
@@ -389,6 +476,7 @@ async def kite_callback(request: Request, request_token: str = "", status: str =
         raise HTTPException(400, f"session exchange failed: {e}")
     A.store.put("kite_access_token", A.vault.encrypt(data["access_token"]))
     A.store.put("kite_token_day", datetime.now(IST).date().isoformat())
+    A.store.put("kite_login_at", datetime.now(IST).isoformat(timespec="seconds"))
     if A.engine.phase == "IDLE" and A.engine.pos is None:
         await A.restart_engine(live=False)
     return RedirectResponse("/?kite=connected")
