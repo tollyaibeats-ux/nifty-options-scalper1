@@ -489,7 +489,10 @@ if STATIC.exists():
 
     @app.get("/{path:path}")
     async def spa(path: str):
+        # the page and service worker must never be cached, or a Home Screen app keeps showing an old
+        # version after an update (the hashed /_next files can be cached safely)
+        nc = {"Cache-Control": "no-cache, no-store, must-revalidate"}
         f = (STATIC / path).resolve()
         if path and f.is_file() and STATIC.resolve() in f.parents:
-            return FileResponse(f)
-        return FileResponse(STATIC / "index.html")
+            return FileResponse(f, headers=nc if f.suffix in (".html", ".js", ".json") else None)
+        return FileResponse(STATIC / "index.html", headers=nc)
