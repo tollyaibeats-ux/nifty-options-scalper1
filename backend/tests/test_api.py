@@ -11,6 +11,7 @@ from app.security import hash_password
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", hash_password("pw123456"))
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/api.db")
+    monkeypatch.setenv("TICK_DIR", f"{tmp_path}/data/ticks")      # keep test files out of ./data
     monkeypatch.setenv("COOKIE_SECURE", "false")
     monkeypatch.setenv("MAX_POSITION_VALUE", "50000")
     monkeypatch.setenv("MAX_LOSS_PER_TRADE", "150")

@@ -112,6 +112,20 @@ class Engine:
         if self.recorder is not None:
             self._tasks.append(asyncio.create_task(self.recorder.run()))
         self.event("INFO", f"engine started ({self.mode}, data={'SIMULATED' if self.feed.is_simulated else 'KITE'})")
+        self._auto_resume()
+
+    def _auto_resume(self) -> None:
+        """Paper only: if auto-trading was on before a restart (deploy, Kite login, crash), switch it back on.
+        Not on simulated prices (Kite not logged in yet) and not after an emergency stop."""
+        if self.mode != "paper" or not self.s.auto_resume_paper or self.feed.is_simulated:
+            return
+        if self.store.get("auto_on:paper") == "":      # never set = on; "" = turned off by emergency stop
+            return
+        if self.store.get(f"halt:paper:{self.now().date().isoformat()}"):
+            return
+        self.running = True
+        self.risk.st.manual_pause = False
+        self.event("INFO", "automated trading RESUMED after restart (paper)")
 
     async def stop(self) -> None:
         for t in self._tasks:
@@ -863,6 +877,8 @@ class Engine:
     def start_trading(self) -> None:
         self.running = True
         self.risk.st.manual_pause = False
+        if self.mode == "paper":
+            self.store.put("auto_on:paper", "1")          # remembered across restarts (see _auto_resume)
         self.event("INFO", f"automated trading STARTED ({self.mode})")
 
     def pause(self) -> None:
@@ -1226,6 +1242,8 @@ class Engine:
 
     async def emergency_stop(self) -> dict:
         self.running = False
+        if self.mode == "paper":
+            self.store.put("auto_on:paper", "")           # emergency stop: stays off until Start is pressed
         self.risk.halt("emergency stop")
         self.store.put(f"halt:{self.mode}:{self.now().date().isoformat()}", "emergency stop")   # survives restarts
         self.event("CRIT", "EMERGENCY STOP pressed")
