@@ -120,3 +120,11 @@ def test_clear_today_paper_trades(client):  # noqa: F811
     assert e.store.trades(day=now.date().isoformat()) == [] and e.risk.st.completed_trades == 0
     with pytest.raises(ValueError):
         e.store.delete_trades(now.date().isoformat(), "live")
+
+
+def test_feed_refused_before_the_open_alerts_from_0845():
+    wd, st, clk = _wd("disconnected", at(8, 50))
+    assert wd.check() is None                                   # first check: could be a blip
+    assert wd.check()[0] == "Live prices disconnected"
+    wd2, st2, clk2 = _wd("disconnected", at(8, 30))
+    assert wd2.check() is None and wd2.check() is None          # before 08:45: quiet

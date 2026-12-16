@@ -131,9 +131,12 @@ class KiteWatchdog:
             if self._due("login", now):
                 msg = ("Your Zerodha login expired at 6 AM." if st["state"] == "expired"
                        else "Zerodha is not logged in today.")
-                return ("Log in to Zerodha", msg + " Open the app and tap Log in to Kite, then Start.", "kite-login")
+                return ("Log in to Zerodha", msg + " Open the app and tap Log in to Kite – paper auto-trading "
+                        "switches back on by itself.", "kite-login")
             return None
-        if st["state"] == "disconnected" and MARKET_WINDOW[0] <= t <= MARKET_WINDOW[1]:
+        # from 08:45, not only market hours: a login Zerodha has cancelled shows up as a refused price feed,
+        # and you want to hear about it before the open, not at 09:17
+        if st["state"] == "disconnected" and LOGIN_WINDOW[0] <= t <= MARKET_WINDOW[1]:
             self.down_checks += 1
             if self.down_checks >= 2 and self._due("feed", now):
                 self.feed_alerted = True
