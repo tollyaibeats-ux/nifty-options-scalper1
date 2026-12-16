@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .alerts import KiteWatchdog, Push, last_kite_reset
+from .paper_history import PaperHistory
 from .backtest_job import FILES, HISTORY_DIR, REPORT_PATH, TRADES_PATH, BacktestJob
 from .broker.paper import PaperBroker
 from .config import Settings
@@ -51,6 +52,9 @@ class App:
         self.engine: Optional[Engine] = None
         self.backtest = BacktestJob(self.s)
         self.push = Push(self.store, self.vault)
+        data_root = Path(self.s.tick_dir).parent
+        self.history = PaperHistory(self.store, data_root / "paper_history", data_root / "momentum_journal.jsonl")
+        self._hist_task = None
         self.watchdog = KiteWatchdog(self.kite_status, self.notify, lambda: datetime.now(IST),
                                      repeat_min=int(os.getenv("ALERT_REPEAT_MIN", "30")))
         self._wd_task = None
@@ -140,6 +144,34 @@ class App:
             self.engine.event("WARN", f"ALERT: {title} – {body}")
         return n
 
+    def roll_history(self, everything: bool = False) -> list[str]:
+        """Archive paper trades day-wise (daily from 05:50, or ALL with everything=True) and refresh."""
+        now = datetime.now(IST)
+        days = self.history.archive(before=None) if everything else self.history.roll_if_due(now)
+        if days and self.engine:
+            self.engine._restore_risk()
+            self.engine._refresh_perf()
+            self.engine.event("WARN", f"paper trades archived day-wise: {', '.join(days)}")
+        return days
+
+    async def history_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.roll_history)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("paper history roll-over failed")
+            await asyncio.sleep(60)
+
+    def one_time_clear(self) -> None:
+        """CLEAR_PAPER_HISTORY_ONCE=<any new value>: archive and clear ALL paper trades once on start-up."""
+        token = os.getenv("CLEAR_PAPER_HISTORY_ONCE", "").strip()
+        if token and self.store.get("paper_clear_token") != token:
+            days = self.roll_history(everything=True)
+            self.store.put("paper_clear_token", token)
+            log.warning("one-time clear: archived and removed paper trades of %s", days or "no days")
+
     async def restart_engine(self, live: bool = False) -> None:
         if self.engine:
             await self.engine.stop()
@@ -155,10 +187,13 @@ async def lifespan(app: FastAPI):
     if not A.pw_hash:
         log.error("set DASHBOARD_PASSWORD (simple PIN) or DASHBOARD_PASSWORD_HASH – the dashboard refuses all logins")
     await A.restart_engine(live=False)  # ALWAYS boot in paper mode
+    await asyncio.to_thread(A.one_time_clear)
+    A._hist_task = asyncio.create_task(A.history_loop())
     A._wd_task = asyncio.create_task(A.watchdog.run())
     yield
-    if A._wd_task:
-        A._wd_task.cancel()
+    for t in (A._wd_task, A._hist_task):
+        if t:
+            t.cancel()
     if A.backtest.running:
         A.backtest.cancel()
     if A.engine:
@@ -361,6 +396,19 @@ async def paper_clear_today(_: str = Depends(require_session)):
     if not res.get("ok"):
         raise HTTPException(400, res.get("error", "not cleared"))
     return res
+
+
+@app.get("/api/paper/history")
+async def paper_history(_: str = Depends(require_session)):
+    return {"days": await asyncio.to_thread(A.history.days)}
+
+
+@app.get("/api/paper/history/{day}/{name}")
+async def paper_history_file(day: str, name: str, _: str = Depends(require_session)):
+    p = A.history.file(day, name)
+    if p is None:
+        raise HTTPException(404, "not found")
+    return FileResponse(p, filename=f"paper_{day}_{name}")
 
 
 @app.get("/api/kite/status")

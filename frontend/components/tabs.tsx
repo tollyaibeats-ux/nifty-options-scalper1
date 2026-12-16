@@ -432,6 +432,26 @@ function MetricsGrid({ m }: { m: Metrics }) {
   );
 }
 
+function PastDaysCard() {
+  const [days, setDays] = useState<{ day: string; trades: number; wins: number; net: number; journal: boolean }[] | null>(null);
+  useEffect(() => { api<{ days: typeof days }>("/api/paper/history").then((r) => setDays(r.days ?? [])).catch(() => setDays([])); }, []);
+  return (
+    <Card title="Past days (paper)">
+      {days === null ? <p className="text-sm text-mute">Loading…</p>
+        : days.length === 0 ? <p className="text-sm text-mute">No past days yet. Each morning at 5:50 the previous days' paper trades are saved here and the app starts clean.</p>
+        : days.map((d) => (
+          <div key={d.day} className="flex items-center justify-between border-b border-line py-2 text-sm last:border-0">
+            <span>{d.day} <span className="text-xs text-mute">{d.trades} tr · {d.trades ? Math.round((d.wins / d.trades) * 100) : 0}% won</span></span>
+            <span className="flex items-center gap-3">
+              <span className={`font-mono ${pnlColor(d.net)}`}>{inr(d.net, 0)}</span>
+              <a className="text-xs text-accent" href={`/api/paper/history/${d.day}/trades.csv`}>CSV</a>
+            </span>
+          </div>
+        ))}
+    </Card>
+  );
+}
+
 export function StatsTab({ s }: { s: State }) {
   const m = s.performance;
   return (
@@ -456,6 +476,7 @@ export function StatsTab({ s }: { s: State }) {
           </div>
         ))}
       </Card>
+      <PastDaysCard />
       <Card title="Backtest">
         <p className="text-sm text-mute">Run and view backtests in the <span className="text-accent">Backtest</span> tab.</p>
       </Card>
