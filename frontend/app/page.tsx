@@ -5,11 +5,13 @@ import { useEngineState } from "@/lib/useEngineState";
 import { Badge, Btn, Dot } from "@/components/ui";
 import { HomeTab, PositionTab, SettingsTab, SignalsTab, StatsTab } from "@/components/tabs";
 import { BacktestTab } from "@/components/BacktestTab";
+import { SellersTab } from "@/components/SellersTab";
 
 const TABS = [
   { id: "home", label: "Home", icon: "◉" },
   { id: "position", label: "Position", icon: "⇅" },
   { id: "signals", label: "Signals", icon: "⚡" },
+  { id: "sellers", label: "Sellers", icon: "⚖" },
   { id: "test", label: "Backtest", icon: "↺" },
   { id: "stats", label: "Stats", icon: "▤" },
   { id: "settings", label: "Settings", icon: "⚙" },
@@ -98,6 +100,7 @@ export default function Page() {
           : tab === "home" ? <HomeTab s={s} act={act} />
           : tab === "position" ? <PositionTab s={s} act={act} />
           : tab === "signals" ? <SignalsTab s={s} />
+          : tab === "sellers" ? <SellersTab />
           : tab === "test" ? <BacktestTab />
           : tab === "stats" ? <StatsTab s={s} />
           : <SettingsTab s={s} act={act} logout={async () => { await api("/api/auth/logout", {}).catch(() => {}); setAuthed(false); }} />}
@@ -106,7 +109,7 @@ export default function Page() {
       {toast && <div className="fixed inset-x-4 bottom-24 z-50 mx-auto max-w-md rounded-xl bg-panel p-3 text-center text-sm shadow-lg ring-1 ring-line">{toast}</div>}
 
       <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-bg/95 pb-[env(safe-area-inset-bottom)] backdrop-blur">
-        <div className="mx-auto grid max-w-xl grid-cols-6">
+        <div className="mx-auto grid max-w-xl grid-cols-7">
           {TABS.map((t) => (
             <button key={t.id} onClick={() => setTab(t.id)}
               className={`flex flex-col items-center gap-0.5 py-2.5 text-[10px] ${tab === t.id ? "text-accent" : "text-mute"}`}>

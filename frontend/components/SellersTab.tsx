@@ -1,0 +1,142 @@
+"use client";
+import { useCallback, useEffect, useState } from "react";
+import { api } from "@/lib/api";
+import { Btn, Card, Stat } from "@/components/ui";
+
+type Row = Record<string, string>;
+type Sent = {
+  latest: Row | null; today: Row[]; breadth: boolean; last_error: string; kite: boolean; next_run: string;
+  weights: Record<string, number>;
+};
+
+const NAMES: Record<string, string> = {
+  oi_flow: "OI added (puts vs calls)", option_buildup: "Option build-up", fut_buildup: "Futures build-up",
+  pcr: "Put-call ratio", orderbook: "Futures order book", breadth: "NIFTY 50 breadth", maxpain: "Max pain vs spot",
+};
+
+const num = (v?: string) => (v === undefined || v === "" ? null : Number(v));
+const tone = (n: number | null) => (n === null ? "text-mute" : n >= 15 ? "text-up" : n <= -15 ? "text-down" : "text-white");
+const hhmm = (t?: string) => (t ? t.slice(11, 16) : "—");
+
+function Bar({ v }: { v: number }) {
+  // −1 … +1, centred
+  const w = Math.min(50, Math.abs(v) * 50);
+  return (
+    <div className="relative h-2 w-full rounded-full bg-line">
+      <div className="absolute top-0 h-2 w-px bg-mute" style={{ left: "50%" }} />
+      <div className={`absolute top-0 h-2 rounded-full ${v >= 0 ? "bg-up" : "bg-down"}`}
+        style={v >= 0 ? { left: "50%", width: `${w}%` } : { right: "50%", width: `${w}%` }} />
+    </div>
+  );
+}
+
+export function SellersTab() {
+  const [d, setD] = useState<Sent | null>(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    api<Sent>("/api/sentiment").then((r) => { setD(r); setErr(""); }).catch((e) => setErr((e as Error).message));
+  }, []);
+  useEffect(() => { load(); const t = setInterval(load, 60_000); return () => clearInterval(t); }, [load]);
+
+  const runNow = async () => {
+    setBusy(true); setErr("");
+    try { await api("/api/sentiment/run", {}); load(); } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
+  };
+
+  if (!d) return <p className="p-10 text-center text-mute">{err || "Loading…"}</p>;
+  const L = d.latest;
+  const score = num(L?.score);
+  const comfort = num(L?.seller_comfort);
+  const lbl = L?.label?.split(" - ") ?? [];
+
+  return (
+    <>
+      <Card title="Seller sentiment" right={<span className="text-xs text-mute">updated {hhmm(L?.time)}</span>}>
+        {!L ? (
+          <p className="text-sm text-mute">
+            {d.kite ? "No reading yet today. It runs every 15 minutes from 9:15 to 3:30 – tap Update now for one."
+              : "Log in to Kite in Settings – this reads the live option chain."}
+          </p>
+        ) : (
+          <>
+            <div className="flex items-end justify-between">
+              <div className={`font-mono text-5xl font-bold tabular-nums ${tone(score)}`}>{score! > 0 ? "+" : ""}{score}</div>
+              <div className="text-right text-xs text-mute">−100 bearish · +100 bullish<br />NIFTY {L.spot}</div>
+            </div>
+            <div className="mt-3"><Bar v={(score ?? 0) / 100} /></div>
+            <p className={`mt-3 text-base font-semibold ${tone(score)}`}>{lbl[0]}</p>
+            {lbl[1] && <p className="text-sm text-mute">{lbl[1]}</p>}
+            {L.note && <p className="mt-2 rounded-lg bg-line/50 px-3 py-2 text-xs text-mute">First reading of the day is the baseline – the flow metrics start from the next one.</p>}
+          </>
+        )}
+        <div className="mt-4">
+          <Btn onClick={runNow} disabled={busy || !d.kite}>{busy ? "Reading…" : "Update now"}</Btn>
+          <p className="mt-1.5 text-center text-xs text-mute">Auto every 15 min, 9:15–3:30 · next {d.next_run.slice(11, 16)}</p>
+        </div>
+        {(err || d.last_error) && <p className="mt-2 text-xs text-down">{err || d.last_error}</p>}
+      </Card>
+
+      {L && (
+        <Card title="Key levels">
+          <div className="grid grid-cols-3 gap-3">
+            <Stat label="Support (put OI)" value={L.support || "—"} className="text-up" />
+            <Stat label="Resistance (call OI)" value={L.resistance || "—"} className="text-down" />
+            <Stat label="Max pain" value={L.max_pain || "—"} />
+            <Stat label="PCR" value={L.pcr || "—"} />
+            <Stat label="Futures" value={L.fut_state || "—"} className="text-sm" />
+            <Stat label="Fut basis" value={L.fut_basis || "—"} />
+            <Stat label="Δ Call OI" value={L.d_ce_oi ? Number(L.d_ce_oi).toLocaleString("en-IN") : "—"} />
+            <Stat label="Δ Put OI" value={L.d_pe_oi ? Number(L.d_pe_oi).toLocaleString("en-IN") : "—"} />
+            <Stat label="Seller comfort" value={comfort === null ? "—" : `${comfort > 0 ? "+" : ""}${comfort}`} className={tone(comfort)} />
+          </div>
+          {L["straddle_chg_%"] && (
+            <p className="mt-3 text-xs text-mute">
+              ATM straddle {Number(L["straddle_chg_%"]) > 0 ? "+" : ""}{L["straddle_chg_%"]}% · VIX {Number(L["vix_chg_%"]) > 0 ? "+" : ""}{L["vix_chg_%"]}% in 15 min.
+              Seller comfort + means premiums and VIX are falling (sellers winning) – bad for option buyers.
+            </p>
+          )}
+        </Card>
+      )}
+
+      {L && (
+        <Card title="What makes up the score">
+          <div className="space-y-2.5">
+            {Object.entries(d.weights).map(([k, w]) => {
+              const v = num(L[`s_${k}`]) ?? 0;
+              return (
+                <div key={k}>
+                  <div className="mb-1 flex justify-between text-xs">
+                    <span>{NAMES[k] ?? k} <span className="text-mute">{Math.round(w * 100)}%</span></span>
+                    <span className={`font-mono ${tone(v * 100)}`}>{v > 0 ? "+" : ""}{v.toFixed(2)}</span>
+                  </div>
+                  <Bar v={v} />
+                </div>
+              );
+            })}
+          </div>
+          {!d.breadth && <p className="mt-3 text-xs text-mute">NIFTY 50 breadth is off (no constituents list on the server); its 10% is shared across the others.</p>}
+        </Card>
+      )}
+
+      <Card title="Today" right={<a className="text-xs text-accent" href="/api/sentiment/csv">CSV</a>}>
+        {d.today.length === 0 ? <p className="text-sm text-mute">No readings today yet.</p>
+          : [...d.today].reverse().map((r) => {
+            const sc = num(r.score);
+            return (
+              <div key={r.time} className="flex items-center justify-between border-b border-line py-2 text-sm last:border-0">
+                <span className="font-mono text-mute">{hhmm(r.time)}</span>
+                <span className="font-mono text-xs text-mute">{r.spot}</span>
+                <span className="w-28 truncate text-right text-xs text-mute">{r.label?.split(" - ")[0]}</span>
+                <span className={`w-12 text-right font-mono ${tone(sc)}`}>{sc! > 0 ? "+" : ""}{sc}</span>
+              </div>
+            );
+          })}
+      </Card>
+
+      <p className="px-1 text-xs text-mute">Information only – it does not change how the momentum strategy trades.</p>
+    </>
+  );
+}

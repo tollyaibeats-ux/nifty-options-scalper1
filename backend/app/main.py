@@ -22,6 +22,7 @@ from .broker.paper import PaperBroker
 from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
+from .seller_sentiment import SellerSentiment
 from .security import Sessions, Vault, hash_password, verify_password
 from .store import Store
 
@@ -63,6 +64,9 @@ class App:
                                      repeat_min=int(os.getenv("ALERT_REPEAT_MIN", "30")))
         self._wd_task = None
         self.kite = None
+        self.sentiment = SellerSentiment(data_root, lambda: self.kite if self.kite_token_valid() else None,
+                                         lambda: datetime.now(IST))
+        self._sent_task = None
 
     # ---------------------------------------------------------------- kite
     def _kite_client(self):
@@ -194,8 +198,9 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(A.one_time_clear)
     A._hist_task = asyncio.create_task(A.history_loop())
     A._wd_task = asyncio.create_task(A.watchdog.run())
+    A._sent_task = asyncio.create_task(A.sentiment.loop())
     yield
-    for t in (A._wd_task, A._hist_task):
+    for t in (A._wd_task, A._hist_task, A._sent_task):
         if t:
             t.cancel()
     if A.backtest.running:
@@ -400,6 +405,37 @@ async def paper_clear_today(_: str = Depends(require_session)):
     if not res.get("ok"):
         raise HTTPException(400, res.get("error", "not cleared"))
     return res
+
+
+# ---------------------------------------------------------------- seller sentiment (information only)
+@app.get("/api/sentiment")
+async def sentiment(day: Optional[str] = None, _: str = Depends(require_session)):
+    st = A.sentiment.status()
+    if day:
+        st["today"] = A.sentiment.rows(day)
+    return st
+
+
+@app.post("/api/sentiment/run")
+async def sentiment_run(_: str = Depends(require_session)):
+    last = A.sentiment.last_run
+    if last and (datetime.now(IST) - last).total_seconds() < 60:
+        raise HTTPException(429, "just updated – try again in a minute")
+    if A.sentiment.get_kite() is None:
+        raise HTTPException(412, "log in to Kite first")
+    try:
+        row = await A.sentiment.run_now()
+    except Exception as e:
+        raise HTTPException(502, f"could not read market data: {e}")
+    return {"ok": True, "row": row}
+
+
+@app.get("/api/sentiment/csv")
+async def sentiment_csv(_: str = Depends(require_session)):
+    f = A.sentiment.log_file
+    if not f.exists():
+        raise HTTPException(404, "no sentiment data yet")
+    return FileResponse(f, media_type="text/csv", filename="seller_sentiment.csv")
 
 
 @app.get("/api/paper/history")
