@@ -23,6 +23,7 @@ from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
 from .seller_sentiment import SellerSentiment
+from .supertrend_view import TIMEFRAMES, summary as st_summary, view as st_view
 from .security import Sessions, Vault, hash_password, verify_password
 from .store import Store
 
@@ -428,6 +429,20 @@ async def sentiment_run(_: str = Depends(require_session)):
     except Exception as e:
         raise HTTPException(502, f"could not read market data: {e}")
     return {"ok": True, "row": row}
+
+
+@app.get("/api/supertrend")
+async def supertrend_api(tf: int = 5, n: int = 10, mult: float = 3.0, _: str = Depends(require_session)):
+    if tf not in TIMEFRAMES or not 2 <= n <= 50 or not 0.5 <= mult <= 10:
+        raise HTTPException(400, "tf must be 1/3/5/15, ATR period 2–50, multiplier 0.5–10")
+    if not A.engine:
+        raise HTTPException(503, "engine not running")
+    bars = list(A.engine.hub.bars.get(A.s.index_symbol, []))
+    now = datetime.now(IST)
+    v = await asyncio.to_thread(st_view, bars, now, tf, n, mult)
+    v["all"] = await asyncio.to_thread(st_summary, bars, now, n, mult)
+    v["simulated"] = A.engine.feed.is_simulated
+    return v
 
 
 @app.get("/api/sentiment/csv")

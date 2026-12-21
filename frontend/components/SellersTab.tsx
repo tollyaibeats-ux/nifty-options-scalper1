@@ -30,6 +30,86 @@ function Bar({ v }: { v: number }) {
   );
 }
 
+type StC = { t: string; o: number; h: number; l: number; c: number; st: number; d: number };
+type StSum = { tf: number; ready: boolean; dir?: string; level?: number; distance?: number; since?: string | null };
+type StView = StSum & { candles: StC[]; close?: number; candle_time?: string; note?: string; all: StSum[]; simulated: boolean };
+
+function StChart({ cs }: { cs: StC[] }) {
+  const W = 340, H = 170, P = 4;
+  const lo = Math.min(...cs.map((c) => Math.min(c.l, c.st)));
+  const hi = Math.max(...cs.map((c) => Math.max(c.h, c.st)));
+  const y = (v: number) => P + (H - 2 * P) * (1 - (v - lo) / (hi - lo || 1));
+  const step = (W - 2 * P) / cs.length;
+  const x = (i: number) => P + step * (i + 0.5);
+  const bw = Math.max(1, step * 0.6);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="h-44 w-full">
+      {cs.map((c, i) => (
+        <g key={c.t}>
+          <line x1={x(i)} x2={x(i)} y1={y(c.h)} y2={y(c.l)} stroke="#8593a3" strokeWidth={0.6} />
+          <rect x={x(i) - bw / 2} width={bw} y={y(Math.max(c.o, c.c))} height={Math.max(0.8, Math.abs(y(c.o) - y(c.c)))}
+            fill={c.c >= c.o ? "#22c55e" : "#ef4444"} opacity={0.8} />
+        </g>
+      ))}
+      {cs.map((c, i) => i > 0 && cs[i - 1].d === c.d ? (
+        <line key={"s" + c.t} x1={x(i - 1)} x2={x(i)} y1={y(cs[i - 1].st)} y2={y(c.st)}
+          stroke={c.d === 1 ? "#22c55e" : "#ef4444"} strokeWidth={2} />
+      ) : null)}
+    </svg>
+  );
+}
+
+function SupertrendCard() {
+  const [tf, setTf] = useState(5);
+  const [v, setV] = useState<StView | null>(null);
+  const [err, setErr] = useState("");
+  const load = useCallback(() => {
+    api<StView>(`/api/supertrend?tf=${tf}`).then((r) => { setV(r); setErr(""); }).catch((e) => setErr((e as Error).message));
+  }, [tf]);
+  useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, [load]);
+  const up = v?.dir === "UP";
+  return (
+    <Card title="Supertrend (10, 3)" right={<span className="text-xs text-mute">NIFTY · closed candles</span>}>
+      <div className="mb-3 grid grid-cols-4 gap-1.5">
+        {[1, 3, 5, 15].map((t) => {
+          const sm = v?.all?.find((a) => a.tf === t);
+          return (
+            <button key={t} onClick={() => setTf(t)}
+              className={`rounded-lg border py-1.5 text-xs ${tf === t ? "border-accent" : "border-line"}`}>
+              <div className="font-semibold">{t} min</div>
+              <div className={!sm?.ready ? "text-mute" : sm.dir === "UP" ? "text-up" : "text-down"}>
+                {!sm?.ready ? "—" : sm.dir === "UP" ? "▲ Up" : "▼ Down"}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      {!v ? <p className="text-sm text-mute">{err || "Loading…"}</p>
+        : !v.ready ? <p className="text-sm text-mute">Not enough {tf}-minute candles yet.</p>
+        : (
+          <>
+            <div className="flex items-end justify-between">
+              <div>
+                <div className={`text-2xl font-bold ${up ? "text-up" : "text-down"}`}>{up ? "▲ UPTREND" : "▼ DOWNTREND"}</div>
+                <div className="text-xs text-mute">since {v.since ? v.since.slice(11, 16) + (v.since.slice(0, 10) !== v.candle_time?.slice(0, 10) ? ` (${v.since.slice(5, 10)})` : "") : "—"}</div>
+              </div>
+              <div className="text-right">
+                <div className="font-mono text-lg">{v.level}</div>
+                <div className="text-xs text-mute">{up ? "support" : "resistance"} · {v.distance! > 0 ? "+" : ""}{v.distance} pts away</div>
+              </div>
+            </div>
+            <StChart cs={v.candles} />
+            <p className="text-xs text-mute">
+              Last {v.candles.length} candles of {tf} min. The line flips when a candle closes past it – {up ? "a close below" : "a close above"} {v.level} turns it {up ? "down" : "up"}.
+              {v.simulated && " Practice prices – log in to Kite for real candles."}
+            </p>
+          </>
+        )}
+      {err && v && <p className="mt-1 text-xs text-down">{err}</p>}
+    </Card>
+  );
+}
+
 export function SellersTab() {
   const [d, setD] = useState<Sent | null>(null);
   const [err, setErr] = useState("");
@@ -78,6 +158,8 @@ export function SellersTab() {
         </div>
         {(err || d.last_error) && <p className="mt-2 text-xs text-down">{err || d.last_error}</p>}
       </Card>
+
+      <SupertrendCard />
 
       {L && (
         <Card title="Key levels">
