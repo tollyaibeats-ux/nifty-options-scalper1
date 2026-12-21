@@ -6,7 +6,7 @@ import { Btn, Card, Stat } from "@/components/ui";
 type Row = Record<string, string>;
 type Sent = {
   latest: Row | null; today: Row[]; breadth: boolean; last_error: string; kite: boolean; next_run: string;
-  weights: Record<string, number>;
+  weights: Record<string, number>; stocks?: number | null; missing?: string[];
 };
 
 const NAMES: Record<string, string> = {
@@ -199,7 +199,8 @@ export function SellersTab() {
               );
             })}
           </div>
-          {!d.breadth && <p className="mt-3 text-xs text-mute">NIFTY 50 breadth is off (no constituents list on the server); its 10% is shared across the others.</p>}
+          {L.adv_dec && <p className="mt-3 text-xs text-mute">NIFTY 50 stocks up/down in the last 15 min: {L.adv_dec}</p>}
+          {!!d.missing?.length && <p className="mt-1 text-xs text-warn">Not found on NSE, left out of breadth: {d.missing.join(", ")}</p>}
         </Card>
       )}
 

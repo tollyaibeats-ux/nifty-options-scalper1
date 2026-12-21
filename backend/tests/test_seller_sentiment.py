@@ -24,9 +24,9 @@ class FakeKite:
     def quote(self, keys):
         out = {}
         for k in keys:
-            if k.endswith("CE"):
+            if k.startswith("NFO:NIFTY2") and k.endswith("CE") or k.startswith("NFO:NIFTY") and k[9:10].isdigit() and k.endswith("CE"):
                 out[k] = {"last_price": self.ce_px, "oi": self.ce_oi}
-            elif k.endswith("PE"):
+            elif k.startswith("NFO:NIFTY") and k[9:10].isdigit() and k.endswith("PE"):
                 out[k] = {"last_price": self.pe_px, "oi": self.pe_oi}
             elif k == "NFO:NIFTYFUT":
                 out[k] = {"last_price": self.fut, "oi": self.fut_oi, "buy_quantity": 300, "sell_quantity": 100}
@@ -75,3 +75,34 @@ def test_labels_and_schedule():
     assert label(50).startswith("STRONG BULLISH") and label(0).startswith("NEUTRAL") and label(-50).startswith("STRONG BEARISH")
     t = next_run_time(dt.datetime(2026, 12, 21, 9, 31, tzinfo=IST))
     assert (t.hour, t.minute) == (9, 45)
+
+
+def test_bundled_nifty50_list_gives_breadth(tmp_path, monkeypatch):
+    import csv
+    from app.seller_sentiment import BUNDLED_CONSTITUENTS
+    monkeypatch.setattr("app.seller_sentiment.time.sleep", lambda s: None)
+    syms = [r["Symbol"] for r in csv.DictReader(BUNDLED_CONSTITUENTS.open())]
+    assert len(syms) == 50 and "BSE" in syms and "WIPRO" not in syms
+
+    class K(FakeKite):
+        up = True
+        def instruments(self, ex):
+            if ex == "NSE":
+                return [{"tradingsymbol": x} for x in syms if x != "TMPV"]      # pretend one was renamed
+            return super().instruments(ex)
+        def quote(self, keys):
+            out = super().quote(keys)
+            for k in keys:
+                if k.startswith("NSE:") and k not in out:
+                    out[k] = {"last_price": 100.0 + (self.n if self.up else -self.n)}
+            return out
+    k = K(); k.n = 0
+    clock = [dt.datetime(2026, 12, 21, 9, 30, 10, tzinfo=IST)]
+    svc = SellerSentiment(tmp_path, lambda: k, lambda: clock[0])
+    svc.run_once()
+    k.n = 5
+    clock[0] += dt.timedelta(minutes=15)
+    row = svc.run_once()
+    assert row["adv_dec"] == "49/0" and row["s_breadth"] == 1.0
+    st = svc.status()
+    assert st["breadth"] and st["stocks"] == 49 and st["missing"] == ["TMPV"] and "breadth" in st["weights"]

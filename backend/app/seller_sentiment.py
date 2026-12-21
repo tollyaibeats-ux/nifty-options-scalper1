@@ -33,6 +33,7 @@ NEAR = 10                 # strikes each side of ATM for flow metrics
 WIDE = 40                 # strikes each side for PCR / max pain / OI walls
 INTERVAL_MIN = 15
 SPOT, VIX = "NSE:NIFTY 50", "NSE:INDIA VIX"
+BUNDLED_CONSTITUENTS = Path(__file__).parent / "resources" / "ind_nifty50list.csv"
 OPEN_T, CLOSE_T = dt.time(9, 15), dt.time(15, 30, 30)
 
 # How much each metric counts toward the final score (sums to 1.0)
@@ -70,11 +71,19 @@ def load_universe(kite, constituents: Optional[Path], today: dt.date):
     for i in nifty:
         if i["expiry"] == expiry and i["instrument_type"] in ("CE", "PE"):
             options[(float(i["strike"]), i["instrument_type"])] = "NFO:" + i["tradingsymbol"]
-    stocks = []
+    stocks, missing = [], []
     if constituents and constituents.exists():
         with constituents.open(newline="") as f:
             stocks = ["NSE:" + r["Symbol"].strip() for r in csv.DictReader(f) if r.get("Symbol")]
-    return {"fut": "NFO:" + fut["tradingsymbol"], "expiry": str(expiry), "options": options, "stocks": stocks,
+        try:
+            known = {"NSE:" + i["tradingsymbol"] for i in kite.instruments("NSE")}
+            missing = [x for x in stocks if x not in known]
+            stocks = [x for x in stocks if x in known]
+            if missing:
+                log.warning("NIFTY 50 list: not found on NSE, skipped: %s", ", ".join(missing))
+        except Exception as e:                      # keep the list as is if the check itself fails
+            log.warning("could not check the NIFTY 50 list: %s", e)
+    return {"missing": [m[4:] for m in missing], "fut": "NFO:" + fut["tradingsymbol"], "expiry": str(expiry), "options": options, "stocks": stocks,
             "day": str(today)}
 
 
@@ -240,7 +249,9 @@ class SellerSentiment:
         self.dir = Path(data_dir)
         self.state_file = self.dir / "sentiment_state.json"
         self.log_file = self.dir / "seller_sentiment.csv"
-        self.constituents = self.dir / "ind_nifty50list.csv"
+        # a list in the data folder overrides the bundled one (NIFTY 50 as of 30 Sep 2026: BSE in, Wipro out)
+        own = self.dir / "ind_nifty50list.csv"
+        self.constituents = own if own.exists() else BUNDLED_CONSTITUENTS
         self.get_kite, self.now = get_kite, now
         self.uni = None
         self.last_error = ""
@@ -296,6 +307,8 @@ class SellerSentiment:
     def status(self) -> dict:
         rows = self.rows()
         return {"latest": rows[-1] if rows else None, "today": rows, "breadth": self.constituents.exists(),
+                "stocks": len(self.uni["stocks"]) if self.uni else None,
+                "missing": self.uni.get("missing", []) if self.uni else [],
                 "last_error": self.last_error, "kite": self.get_kite() is not None,
                 "next_run": next_run_time(self.now()).isoformat(timespec="minutes"),
                 "weights": weights(self.constituents.exists())}
