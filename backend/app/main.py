@@ -22,6 +22,7 @@ from .broker.paper import PaperBroker
 from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
+from .opening_candle import fetch as opening_fetch
 from .seller_sentiment import SellerSentiment
 from .supertrend_view import TIMEFRAMES, summary as st_summary, view as st_view
 from .security import Sessions, Vault, hash_password, verify_password
@@ -443,6 +444,34 @@ async def supertrend_api(tf: int = 5, n: int = 10, mult: float = 3.0, _: str = D
     v["all"] = await asyncio.to_thread(st_summary, bars, now, n, mult)
     v["simulated"] = A.engine.feed.is_simulated
     return v
+
+
+_opening_cache: dict = {}
+
+
+@app.get("/api/opening")
+async def opening(days: int = 30, csv: bool = False, _: str = Depends(require_session)):
+    """First 5-minute NIFTY candle (09:15–09:20) of each of the last `days` trading days."""
+    if not 1 <= days <= 60:
+        raise HTTPException(400, "days must be 1–60")
+    kite = A.kite if A.kite_token_valid() else None
+    if kite is None:
+        raise HTTPException(412, "log in to Kite first")
+    hit = _opening_cache.get(days)
+    if not hit or (datetime.now(IST) - hit[0]).total_seconds() > 300:
+        try:
+            data = await asyncio.to_thread(opening_fetch, kite, days)
+        except Exception as e:
+            raise HTTPException(502, f"could not read history from Kite: {e}")
+        hit = _opening_cache[days] = (datetime.now(IST), data)
+    data = hit[1]
+    if csv:
+        lines = ["date,open,high,low,close,range,move,gap"] + [
+            f"{d['date']},{d['open']},{d['high']},{d['low']},{d['close']},{d['range']},{d['move']},{'' if d['gap'] is None else d['gap']}"
+            for d in data["days"]]
+        return Response("\n".join(lines) + "\n", media_type="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=nifty_first_5min.csv"})
+    return data
 
 
 @app.get("/api/sentiment/csv")

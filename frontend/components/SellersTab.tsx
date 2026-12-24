@@ -110,6 +110,49 @@ function SupertrendCard() {
   );
 }
 
+type OpenDay = { date: string; open: number; high: number; low: number; close: number; range: number; move: number; gap: number | null };
+type Opening = { days: OpenDay[]; count: number; avg_range?: number; median_range?: number; max_range?: number;
+  min_range?: number; avg_move?: number; up?: number; down?: number };
+
+function OpeningCard() {
+  const [o, setO] = useState<Opening | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => { api<Opening>("/api/opening?days=30").then(setO).catch((e) => setErr((e as Error).message)); }, []);
+  const sg = (n: number) => `${n > 0 ? "+" : ""}${n.toFixed(1)}`;
+  const day = (d: string) => new Date(d + "T00:00:00").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
+  return (
+    <Card title="First 5-min candle (9:15–9:20)" right={<a className="text-xs text-accent" href="/api/opening?days=30&csv=true">CSV</a>}>
+      {!o ? <p className="text-sm text-mute">{err || "Loading 30 days from Zerodha…"}</p>
+        : o.count === 0 ? <p className="text-sm text-mute">No candles returned.</p>
+        : (
+          <>
+            <div className="grid grid-cols-3 gap-3">
+              <Stat label="Avg range (high−low)" value={`${o.avg_range} pts`} />
+              <Stat label="Median range" value={`${o.median_range} pts`} />
+              <Stat label="Avg move (open→close)" value={`${o.avg_move} pts`} />
+              <Stat label="Biggest range" value={`${o.max_range} pts`} />
+              <Stat label="Smallest range" value={`${o.min_range} pts`} />
+              <Stat label="Green / red" value={`${o.up} / ${o.down}`} />
+            </div>
+            <div className="mt-3 flex justify-between border-b border-line pb-1 text-[10px] uppercase text-mute">
+              <span className="w-24">Day</span><span className="w-14 text-right">Range</span>
+              <span className="w-14 text-right">Move</span><span className="w-14 text-right">Gap</span>
+            </div>
+            {o.days.map((d) => (
+              <div key={d.date} className="flex justify-between border-b border-line py-1.5 font-mono text-sm last:border-0">
+                <span className="w-24 font-sans text-xs text-mute">{day(d.date)}</span>
+                <span className="w-14 text-right">{d.range.toFixed(1)}</span>
+                <span className={`w-14 text-right ${d.move > 0 ? "text-up" : d.move < 0 ? "text-down" : ""}`}>{sg(d.move)}</span>
+                <span className="w-14 text-right text-mute">{d.gap === null ? "—" : sg(d.gap)}</span>
+              </div>
+            ))}
+            <p className="mt-2 text-xs text-mute">Range = high − low of the 9:15 candle. Move = close − open. Gap = open − previous day's close.</p>
+          </>
+        )}
+    </Card>
+  );
+}
+
 export function SellersTab() {
   const [d, setD] = useState<Sent | null>(null);
   const [err, setErr] = useState("");
@@ -218,6 +261,8 @@ export function SellersTab() {
             );
           })}
       </Card>
+
+      <OpeningCard />
 
       <p className="px-1 text-xs text-mute">Information only – it does not change how the momentum strategy trades.</p>
     </>
