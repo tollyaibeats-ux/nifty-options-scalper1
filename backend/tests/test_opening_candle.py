@@ -36,3 +36,19 @@ def test_keeps_last_n_days_and_fetch_uses_5minute():
             return rows
     s = fetch(K(), 30)
     assert s["count"] == 30 and s["days"][-1]["date"] == "2026-11-11"
+
+
+def test_break_and_follow_through():
+    d = dt.date(2026, 12, 22)
+    t = lambda h, m: dt.datetime.combine(d, dt.time(h, m), IST)
+    rows = [dict(date=t(9, 15), open=100, high=110, low=95, close=108),      # green first candle
+            dict(date=t(9, 20), open=108, high=109, low=96, close=100),      # inside
+            dict(date=t(9, 25), open=100, high=125, low=99, close=124),      # breaks high first
+            dict(date=t(10, 10), open=124, high=140, low=120, close=135),
+            dict(date=t(15, 25), open=135, high=136, low=90, close=92)]      # day ends below first close
+    s = summarise(rows, 30)
+    x = s["days"][0]
+    assert x["break"] == "high" and x["break_time"] == "09:25" and x["hour_up"] == 30 and not x["both_broken"]
+    assert x["to_1015"] == 27 and x["day_move"] == -16
+    assert s["break_with_colour_pct"] == 100 and s["hour_same_dir_pct"] == 100 and s["day_same_dir_pct"] == 0
+    assert s["avg_follow_points"] == 30

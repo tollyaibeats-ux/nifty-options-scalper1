@@ -112,7 +112,10 @@ function SupertrendCard() {
 
 type OpenDay = { date: string; open: number; high: number; low: number; close: number; range: number; move: number; gap: number | null };
 type Opening = { days: OpenDay[]; count: number; avg_range?: number; median_range?: number; max_range?: number;
-  min_range?: number; avg_move?: number; up?: number; down?: number };
+  min_range?: number; avg_move?: number; up?: number; down?: number;
+  break_high_first?: number; break_low_first?: number; break_with_colour_pct?: number | null;
+  both_sides_first_hour_pct?: number | null; avg_follow_points?: number | null; follow_20_plus_pct?: number | null;
+  hour_same_dir_pct?: number | null; day_same_dir_pct?: number | null };
 
 function OpeningCard() {
   const [o, setO] = useState<Opening | null>(null);
@@ -133,6 +136,12 @@ function OpeningCard() {
               <Stat label="Biggest range" value={`${o.max_range} pts`} />
               <Stat label="Smallest range" value={`${o.min_range} pts`} />
               <Stat label="Green / red" value={`${o.up} / ${o.down}`} />
+              <Stat label="Broke high / low first" value={`${o.break_high_first} / ${o.break_low_first}`} />
+              <Stat label="Break follows colour" value={`${o.break_with_colour_pct ?? "—"}%`} />
+              <Stat label="Both sides hit by 10:15" value={`${o.both_sides_first_hour_pct ?? "—"}%`} />
+              <Stat label="Avg run after break (1 hr)" value={`${o.avg_follow_points ?? "—"} pts`} />
+              <Stat label="Run ≥ 20 pts" value={`${o.follow_20_plus_pct ?? "—"}%`} />
+              <Stat label="Same dir at 10:15 / close" value={`${o.hour_same_dir_pct ?? "—"}% / ${o.day_same_dir_pct ?? "—"}%`} />
             </div>
             <div className="mt-3 flex justify-between border-b border-line pb-1 text-[10px] uppercase text-mute">
               <span className="w-24">Day</span><span className="w-14 text-right">Range</span>

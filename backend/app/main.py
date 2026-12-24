@@ -22,7 +22,7 @@ from .broker.paper import PaperBroker
 from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
-from .opening_candle import fetch as opening_fetch
+from .opening_candle import fetch as opening_fetch, log_report as opening_log_report
 from .seller_sentiment import SellerSentiment
 from .supertrend_view import TIMEFRAMES, summary as st_summary, view as st_view
 from .security import Sessions, Vault, hash_password, verify_password
@@ -201,6 +201,7 @@ async def lifespan(app: FastAPI):
     A._hist_task = asyncio.create_task(A.history_loop())
     A._wd_task = asyncio.create_task(A.watchdog.run())
     A._sent_task = asyncio.create_task(A.sentiment.loop())
+    asyncio.create_task(_opening_log_once())
     yield
     for t in (A._wd_task, A._hist_task, A._sent_task):
         if t:
@@ -447,6 +448,16 @@ async def supertrend_api(tf: int = 5, n: int = 10, mult: float = 3.0, _: str = D
 
 
 _opening_cache: dict = {}
+
+
+async def _opening_log_once():
+    """At startup, write the first-5-minute candle analysis to the log (needs a valid Kite login)."""
+    await asyncio.sleep(15)
+    if A.kite_token_valid() and A.kite is not None:
+        try:
+            await asyncio.to_thread(opening_log_report, A.kite, logging.getLogger("opening"), 30)
+        except Exception as e:
+            logging.getLogger("opening").warning("first-5min report failed: %s", e)
 
 
 @app.get("/api/opening")
