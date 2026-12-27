@@ -148,14 +148,20 @@ function OpeningCard() {
               <span className="w-14 text-right">Move</span><span className="w-14 text-right">Gap</span>
             </div>
             {o.days.map((d) => (
-              <div key={d.date} className="flex justify-between border-b border-line py-1.5 font-mono text-sm last:border-0">
-                <span className="w-24 font-sans text-xs text-mute">{day(d.date)}</span>
-                <span className="w-14 text-right">{d.range.toFixed(1)}</span>
-                <span className={`w-14 text-right ${d.move > 0 ? "text-up" : d.move < 0 ? "text-down" : ""}`}>{sg(d.move)}</span>
-                <span className="w-14 text-right text-mute">{d.gap === null ? "—" : sg(d.gap)}</span>
+              <div key={d.date} className="border-b border-line py-1.5 last:border-0">
+                <div className="flex justify-between font-mono text-sm">
+                  <span className="w-24 font-sans text-xs text-mute">{day(d.date)}</span>
+                  <span className="w-14 text-right">{d.range.toFixed(1)}</span>
+                  <span className={`w-14 text-right ${d.move > 0 ? "text-up" : d.move < 0 ? "text-down" : ""}`}>{sg(d.move)}</span>
+                  <span className="w-14 text-right text-mute">{d.gap === null ? "—" : sg(d.gap)}</span>
+                </div>
+                <div className="mt-0.5 grid grid-cols-4 font-mono text-[11px] text-mute">
+                  <span>O {d.open.toFixed(1)}</span><span>H {d.high.toFixed(1)}</span>
+                  <span>L {d.low.toFixed(1)}</span><span className="text-right">C {d.close.toFixed(1)}</span>
+                </div>
               </div>
             ))}
-            <p className="mt-2 text-xs text-mute">Range = high − low of the 9:15 candle. Move = close − open. Gap = open − previous day's close.</p>
+            <p className="mt-2 text-xs text-mute">O/H/L/C = open, high, low, close of the 9:15 candle. Range = high − low. Move = close − open. Gap = open − previous day's close.</p>
           </>
         )}
     </Card>
