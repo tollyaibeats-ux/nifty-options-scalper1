@@ -22,6 +22,7 @@ from .broker.paper import PaperBroker
 from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
+from .opening_backtest import log_report as open_bt_report
 from .opening_candle import fetch as opening_fetch, log_report as opening_log_report
 from .seller_sentiment import SellerSentiment
 from .supertrend_view import TIMEFRAMES, summary as st_summary, view as st_view
@@ -458,6 +459,10 @@ async def _opening_log_once():
             await asyncio.to_thread(opening_log_report, A.kite, logging.getLogger("opening"), 30)
         except Exception as e:
             logging.getLogger("opening").warning("first-5min report failed: %s", e)
+        try:
+            await asyncio.to_thread(open_bt_report, A.kite, logging.getLogger("opening"), 120)
+        except Exception as e:
+            logging.getLogger("opening").warning("opening backtest failed: %s", e)
 
 
 @app.get("/api/opening")
