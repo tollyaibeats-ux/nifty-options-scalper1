@@ -46,6 +46,12 @@ export type State = {
   kite?: { state: "connected" | "disconnected" | "expired" | "not_logged_in" | "not_configured";
           logged_in_at: string | null; expires_at: string | null; token_valid: boolean; feed_connected: boolean;
           simulated_data: boolean; alerts_devices: number };
+  account?: {
+    capital: number; balance: number; realized: number; charges: number; trades: number; wins: number;
+    win_pct: number | null; growth_pct: number; max_dd: number; peak: number; best: number | null; worst: number | null;
+    start: string; end: string; day: number; days_total: number; started: boolean; finished: boolean;
+    daily: Record<string, number>;
+  } | null;
   momentum?: { enabled: boolean; only: boolean; rule: string; min_score?: number; max_hold_sec?: number;
                levels?: { high: number | null; low: number | null; call_wall: number | null; put_wall: number | null } | null; target: number; stop: number; lots: number;
                bursts_today: number;

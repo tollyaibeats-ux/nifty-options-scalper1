@@ -24,6 +24,7 @@ from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
 from .opening_backtest import log_report as open_bt_report
 from .opening_candle import fetch as opening_fetch, log_report as opening_log_report
+from .paper_account import PaperAccount
 from .seller_sentiment import SellerSentiment
 from .supertrend_view import TIMEFRAMES, summary as st_summary, view as st_view
 from .security import Sessions, Vault, hash_password, verify_password
@@ -42,6 +43,8 @@ class App:
     def __init__(self):
         self.s = Settings.from_env()
         self.store = Store(self.s.database_url)
+        self.account = PaperAccount(self.store, days=int(os.getenv("PAPER_ACCOUNT_DAYS", "30")))
+        self.store.after_trade = self.account.on_trade
         self.session_days = int(os.getenv("SESSION_DAYS", "30"))
         self.sessions = Sessions(self.store, self.session_days * 86400)
         self.vault = Vault(os.getenv("MASTER_KEY"))
@@ -146,7 +149,10 @@ class App:
         else:
             broker = PaperBroker(cash=float(os.getenv("PAPER_CAPITAL", "50000")),
                                  slippage=s.slippage_ticks_per_side * s.tick_size)
-        return Engine(s, self.store, feed, broker)
+            broker.cash_fn = self.account.balance        # the ₹ challenge balance – no refills
+        eng = Engine(s, self.store, feed, broker)
+        eng.account = self.account
+        return eng
 
     def notify(self, title: str, body: str, tag: str = "scalper") -> int:
         n = self.push.send(title, body, tag)
@@ -175,6 +181,26 @@ class App:
                 log.exception("paper history roll-over failed")
             await asyncio.sleep(60)
 
+    def account_reset_once(self) -> None:
+        """PAPER_ACCOUNT_RESET=<new value>: fresh paper account – wipes ALL paper history (trades, day archives,
+        momentum journal), sets the balance to PAPER_CAPITAL from PAPER_ACCOUNT_START (YYYY-MM-DD) and leaves
+        auto-trading OFF until Start is pressed. Runs once per value."""
+        token = os.getenv("PAPER_ACCOUNT_RESET", "").strip()
+        if not token or self.store.get("paper_account_token") == token:
+            return
+        import shutil
+        from datetime import date as _date
+        n = self.store.delete_all_paper()
+        shutil.rmtree(self.history.root, ignore_errors=True)
+        if self.history.journal.exists():
+            self.history.journal.unlink()
+        start = _date.fromisoformat(os.getenv("PAPER_ACCOUNT_START", datetime.now(IST).date().isoformat()))
+        cap = float(os.getenv("PAPER_CAPITAL", "50000"))
+        self.account.reset(cap, start)
+        self.store.put("auto_on:paper", "")
+        self.store.put("paper_account_token", token)
+        log.warning("paper account reset: ₹%s from %s, %d paper trades and all day archives removed", cap, start, n)
+
     def one_time_clear(self) -> None:
         """CLEAR_PAPER_HISTORY_ONCE=<any new value>: archive and clear ALL paper trades once on start-up."""
         token = os.getenv("CLEAR_PAPER_HISTORY_ONCE", "").strip()
@@ -197,6 +223,7 @@ A = App()
 async def lifespan(app: FastAPI):
     if not A.pw_hash:
         log.error("set DASHBOARD_PASSWORD (simple PIN) or DASHBOARD_PASSWORD_HASH – the dashboard refuses all logins")
+    await asyncio.to_thread(A.account_reset_once)
     await A.restart_engine(live=False)  # ALWAYS boot in paper mode
     await asyncio.to_thread(A.one_time_clear)
     A._hist_task = asyncio.create_task(A.history_loop())

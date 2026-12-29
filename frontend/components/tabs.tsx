@@ -9,6 +9,46 @@ const PositionChart = dynamic(() => import("./PositionChart"), { ssr: false });
 type Act = (path: string, body?: unknown) => Promise<void>;
 
 // ======================================================================= HOME
+function AccountCard({ a }: { a: NonNullable<State["account"]> }) {
+  const inr = (n: number) => `₹${Math.round(n).toLocaleString("en-IN")}`;
+  const sg = (n: number) => `${n >= 0 ? "+" : "−"}${inr(Math.abs(n))}`;
+  const up = a.realized >= 0;
+  const days = Object.entries(a.daily).sort(([x], [y]) => (x < y ? 1 : -1));
+  const md = (d: string) => new Date(d + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+  return (
+    <Card title={`Paper account · ${inr(a.capital)} challenge`}
+      right={<span className="text-xs text-mute">{!a.started ? `starts ${md(a.start)}` : a.finished ? "finished" : `day ${a.day} of ${a.days_total}`}</span>}>
+      <div className="flex items-end justify-between">
+        <div>
+          <div className="text-[11px] text-mute">Balance (no refills)</div>
+          <div className="font-mono text-3xl font-bold tabular-nums">{inr(a.balance)}</div>
+        </div>
+        <div className={`text-right font-mono ${up ? "text-up" : "text-down"}`}>
+          <div className="text-lg font-semibold">{sg(a.realized)}</div>
+          <div className="text-xs">{a.growth_pct >= 0 ? "+" : ""}{a.growth_pct.toFixed(1)}%</div>
+        </div>
+      </div>
+      <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+        <Stat label="Trades" value={String(a.trades)} />
+        <Stat label="Win rate" value={a.win_pct === null ? "—" : `${a.win_pct}%`} />
+        <Stat label="Max drop" value={inr(a.max_dd)} className={a.max_dd > 0 ? "text-down" : ""} />
+        <Stat label="Charges" value={inr(a.charges)} />
+      </div>
+      {days.length > 0 && (
+        <div className="mt-3 border-t border-line pt-2">
+          {days.slice(0, 7).map(([d, v]) => (
+            <div key={d} className="flex justify-between py-0.5 font-mono text-sm">
+              <span className="font-sans text-xs text-mute">{md(d)}</span>
+              <span className={v >= 0 ? "text-up" : "text-down"}>{sg(v)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="mt-2 text-xs text-mute">{md(a.start)} – {md(a.end)}. A trade that costs more than the balance is refused.</p>
+    </Card>
+  );
+}
+
 export function HomeTab({ s, act }: { s: State; act: Act }) {
   const r = s.risk;
   const status = r.halted_reason ? `Stopped for today: ${r.halted_reason}`
@@ -18,6 +58,7 @@ export function HomeTab({ s, act }: { s: State; act: Act }) {
     : s.position ? "In a trade" : "Scanning for valid setups";
   return (
     <div className="space-y-3">
+      {s.account && <AccountCard a={s.account} />}
       <div className="grid grid-cols-2 gap-3">
         {Object.entries(s.indices).map(([k, v]) => (
           <Card key={k} className="!p-3">

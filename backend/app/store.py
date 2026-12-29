@@ -46,6 +46,7 @@ class Store:
             os.makedirs(os.path.dirname(url.replace("sqlite:///", "")) or ".", exist_ok=True)
         self.engine = create_engine(url, future=True)
         meta.create_all(self.engine)
+        self.after_trade = None          # callback(TradeRecord) – the paper challenge account
 
     def add_trade(self, t: TradeRecord) -> int:
         with self.engine.begin() as c:
@@ -54,7 +55,19 @@ class Store:
                                                 entry_price=t.entry_price, exit_time=t.exit_time, exit_price=t.exit_price,
                                                 exit_reason=t.exit_reason, gross_pnl=t.gross_pnl, charges=t.charges,
                                                 net_pnl=t.net_pnl, stop=t.stop, target=t.target, mode=t.mode))
-            return r.inserted_primary_key[0]
+            rid = r.inserted_primary_key[0]
+        if self.after_trade:
+            try:
+                self.after_trade(t)
+            except Exception:              # the account must never break trade recording
+                import logging
+                logging.getLogger("store").exception("paper account update failed")
+        return rid
+
+    def delete_all_paper(self) -> int:
+        """Remove every PAPER trade (fresh start of the paper account). Never touches live."""
+        with self.engine.begin() as c:
+            return c.execute(delete(trades).where(trades.c.mode == "paper")).rowcount
 
     def delete_trades(self, day: str, mode: str) -> int:
         """Remove one day's trades of one mode (used to wipe PAPER practice trades). Never touches live."""

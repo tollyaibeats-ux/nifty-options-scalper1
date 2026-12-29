@@ -29,6 +29,7 @@ class PaperBroker(Broker):
     def __init__(self, cash: float = 100_000.0, slippage: float = 0.05, partial_fill_prob: float = 0.0,
                  reject_prob: float = 0.0, seed: Optional[int] = None):
         self.cash = cash
+        self.cash_fn = None              # when set (paper challenge account), the spendable balance comes from it
         self.slippage = slippage
         self.partial_fill_prob = partial_fill_prob
         self.reject_prob = reject_prob
@@ -103,6 +104,10 @@ class PaperBroker(Broker):
             return {k: v for k, v in self._pos.items() if v}
 
     def available_cash(self) -> float:
+        if self.cash_fn is not None:
+            v = self.cash_fn()
+            if v is not None:
+                return float(v)
         return self.cash
 
     def healthy(self) -> bool:

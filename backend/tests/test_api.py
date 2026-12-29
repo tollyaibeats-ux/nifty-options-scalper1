@@ -78,3 +78,26 @@ def test_simple_pin_and_session_survives_restart(tmp_path, monkeypatch):
     with TestClient(m.app) as c2:
         c2.cookies.set("scalper_session", tok)
         assert c2.get("/api/auth/me").json()["authenticated"] is True
+
+
+def test_paper_account_reset_on_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", hash_password("pw123456"))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/acc.db")
+    monkeypatch.setenv("TICK_DIR", f"{tmp_path}/data/ticks")
+    monkeypatch.setenv("COOKIE_SECURE", "false")
+    monkeypatch.setenv("PAPER_CAPITAL", "50000")
+    monkeypatch.setenv("PAPER_ACCOUNT_START", "2026-12-30")
+    monkeypatch.setenv("PAPER_ACCOUNT_RESET", "challenge-1")
+    arch = tmp_path / "data" / "paper_history" / "2026-12-20"
+    arch.mkdir(parents=True)
+    (arch / "trades.csv").write_text("x\n")
+    import app.main as m
+    importlib.reload(m)
+    with TestClient(m.app) as c:
+        c.post("/api/auth/login", json={"password": "pw123456"})
+        st = c.get("/api/state").json()
+        assert st["running"] is False
+        acc = st["account"]
+        assert acc["capital"] == 50000 and acc["balance"] == 50000 and acc["start"] == "2026-12-30"
+        assert not arch.exists()
+        assert m.A.engine.broker.available_cash() == 50000

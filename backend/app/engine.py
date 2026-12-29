@@ -883,10 +883,14 @@ class Engine:
 
     def pause(self) -> None:
         self.risk.st.manual_pause = True
+        if self.mode == "paper":
+            self.store.put("auto_on:paper", "")           # a pause survives restarts until Start is pressed
         self.event("INFO", "paused – no new entries; open position still managed")
 
     def resume(self) -> None:
         self.risk.st.manual_pause = False
+        if self.mode == "paper" and self.running:
+            self.store.put("auto_on:paper", "1")
         self.event("INFO", "resumed")
 
     # =============================================================== momentum bursts
@@ -1334,6 +1338,7 @@ class Engine:
             "signals": list(self.signals)[:20], "trades_today": [t.as_dict() for t in today],
             "day_net": round(sum(t.net_pnl for t in today), 2), "day_charges": round(sum(t.charges for t in today), 2),
             "performance": self._perf_cache, "note": self.note,
+            "account": self.account.summary(now.date()) if getattr(self, "account", None) and self.mode == "paper" else None,
             "momentum": {"enabled": self.s.momentum_enabled, "only": self.s.momentum_only,
                          "rule": f"{self.s.burst_points:g} pts in {self.s.burst_window_sec:g}s",
                          "min_score": self.s.momentum_min_score, "max_hold_sec": self.s.momentum_max_hold_sec,
