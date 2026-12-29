@@ -12,9 +12,33 @@ from typing import Optional
 KEY = "paper_account"
 
 
+def _trading_day(d: date, holidays: set) -> bool:
+    return d.weekday() < 5 and d.isoformat() not in holidays
+
+
 class PaperAccount:
-    def __init__(self, store, days: int = 30):
-        self.store, self.days = store, days
+    """`days` counts TRADING days (Mon–Fri, minus `holidays` given as YYYY-MM-DD strings)."""
+
+    def __init__(self, store, days: int = 20, holidays: Optional[set] = None):
+        self.store, self.days, self.holidays = store, days, set(holidays or ())
+
+    def end_date(self, start: date) -> date:
+        d, n = start, 0
+        while True:
+            if _trading_day(d, self.holidays):
+                n += 1
+                if n == self.days:
+                    return d
+            d += timedelta(days=1)
+
+    def trading_day_no(self, start: date, today: date) -> int:
+        if today < start:
+            return 0
+        n, d = 0, start
+        while d <= today:
+            n += _trading_day(d, self.holidays)
+            d += timedelta(days=1)
+        return n
 
     def _get(self) -> Optional[dict]:
         v = self.store.get(KEY)
@@ -57,10 +81,10 @@ class PaperAccount:
         if not a:
             return None
         start = date.fromisoformat(a["start"])
-        end = start + timedelta(days=self.days - 1)
+        end = self.end_date(start)
         bal = a["capital"] + a["realized"]
         return {**a, "balance": round(bal, 2), "growth_pct": round(100 * a["realized"] / a["capital"], 2),
                 "win_pct": round(100 * a["wins"] / a["trades"]) if a["trades"] else None,
                 "end": end.isoformat(), "days_total": self.days,
-                "day": max(0, min(self.days, (today - start).days + 1)) if today >= start else 0,
+                "day": min(self.days, self.trading_day_no(start, today)),
                 "started": today >= start, "finished": today > end}

@@ -43,7 +43,8 @@ class App:
     def __init__(self):
         self.s = Settings.from_env()
         self.store = Store(self.s.database_url)
-        self.account = PaperAccount(self.store, days=int(os.getenv("PAPER_ACCOUNT_DAYS", "30")))
+        self.account = PaperAccount(self.store, days=int(os.getenv("PAPER_ACCOUNT_DAYS", "20")),
+                                    holidays={x.strip() for x in os.getenv("NSE_HOLIDAYS", "").split(",") if x.strip()})
         self.store.after_trade = self.account.on_trade
         self.session_days = int(os.getenv("SESSION_DAYS", "30"))
         self.sessions = Sessions(self.store, self.session_days * 86400)
@@ -388,9 +389,14 @@ async def ws(websocket: WebSocket):
         return
     await websocket.accept()
     try:
+        n = 0
         while True:
-            await websocket.send_text(json.dumps({**A.engine.state(), "kite": A.kite_status()}, default=str))
-            await asyncio.sleep(1)
+            if n % 4 == 0:                                   # full state once a second
+                await websocket.send_text(json.dumps({**A.engine.state(), "kite": A.kite_status()}, default=str))
+            elif A.engine and (pt := A.engine.pos_tick()):   # open trade: price + P&L 4× a second
+                await websocket.send_text(json.dumps(pt, default=str))
+            n += 1
+            await asyncio.sleep(0.25)
     except (WebSocketDisconnect, RuntimeError):
         pass
 

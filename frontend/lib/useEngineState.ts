@@ -30,7 +30,17 @@ export function useEngineState(enabled: boolean) {
         retry = 0; setConnected(true);
         if (poll) { clearInterval(poll); poll = null; }
       };
-      ws.onmessage = (e) => { setState(JSON.parse(e.data)); setLastUpdate(Date.now()); };
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "pos") {          // light 4×/s update for the open trade
+          setState((s) => (s && s.position && s.position.symbol === m.symbol
+            ? { ...s, position: { ...s.position, ltp: m.ltp, unrealized_net: m.unrealized_net,
+                underlying_ltp: m.underlying_ltp ?? s.position.underlying_ltp, peak: m.peak ?? s.position.peak } }
+            : s));
+          return;
+        }
+        setState(m); setLastUpdate(Date.now());
+      };
       ws.onclose = () => {
         setConnected(false); startPolling();
         if (!stop) setTimeout(connect, Math.min(15000, 1000 * 2 ** retry++));

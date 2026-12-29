@@ -95,3 +95,27 @@ export function HoldButton({ label, onConfirm, ms = 1500 }: { label: string; onC
     </button>
   );
 }
+
+/** A number that glides to each new value (≈0.4 s ease-out) instead of jumping. */
+export function Rolling({ value, format, ms = 400 }: { value: number | null | undefined; format: (n: number) => string; ms?: number }) {
+  const [shown, setShown] = useState<number | null>(value ?? null);
+  const from = useRef<number | null>(value ?? null);
+  const raf = useRef<number | null>(null);
+  useEffect(() => {
+    if (value === null || value === undefined) { setShown(null); from.current = null; return; }
+    const start = from.current ?? value;
+    if (start === value) { setShown(value); from.current = value; return; }
+    const t0 = performance.now();
+    if (raf.current) cancelAnimationFrame(raf.current);
+    const step = (t: number) => {
+      const k = Math.min(1, (t - t0) / ms);
+      const v = start + (value - start) * (1 - Math.pow(1 - k, 3));
+      from.current = v;
+      setShown(v);
+      if (k < 1) raf.current = requestAnimationFrame(step);
+    };
+    raf.current = requestAnimationFrame(step);
+    return () => { if (raf.current) cancelAnimationFrame(raf.current); };
+  }, [value, ms]);
+  return <>{shown === null ? "—" : format(shown)}</>;
+}

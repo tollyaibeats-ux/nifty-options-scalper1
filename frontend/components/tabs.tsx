@@ -2,7 +2,7 @@
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { api, ApiError, inr, Metrics, pct, pnlColor, State } from "@/lib/api";
-import { Badge, Btn, Card, HoldButton, Sheet, Sparkline, Stat } from "./ui";
+import { Badge, Btn, Card, HoldButton, Rolling, Sheet, Sparkline, Stat } from "./ui";
 
 const PositionChart = dynamic(() => import("./PositionChart"), { ssr: false });
 
@@ -17,7 +17,7 @@ function AccountCard({ a }: { a: NonNullable<State["account"]> }) {
   const md = (d: string) => new Date(d + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" });
   return (
     <Card title={`Paper account · ${inr(a.capital)} challenge`}
-      right={<span className="text-xs text-mute">{!a.started ? `starts ${md(a.start)}` : a.finished ? "finished" : `day ${a.day} of ${a.days_total}`}</span>}>
+      right={<span className="text-xs text-mute">{!a.started ? `starts ${md(a.start)}` : a.finished ? "finished" : `trading day ${a.day} of ${a.days_total}`}</span>}>
       <div className="flex items-end justify-between">
         <div>
           <div className="text-[11px] text-mute">Balance (no refills)</div>
@@ -230,7 +230,7 @@ function QuickScalpCard({ s, act }: { s: State; act: Act }) {
         <div className="flex items-end justify-between">
           <div>
             <div className={`font-mono text-4xl font-semibold tabular-nums ${pnlColor(pts)}`}>{pts >= 0 ? "+" : ""}{pts} pts</div>
-            <div className={`font-mono text-sm ${pnlColor(p.unrealized_net)}`}>{inr(p.unrealized_net)} net</div>
+            <div className={`font-mono text-sm tabular-nums ${pnlColor(p.unrealized_net)}`}><Rolling value={p.unrealized_net} format={(n) => inr(n)} /> net</div>
           </div>
           <div className="text-right font-mono text-xs text-mute">
             <div>entry {p.entry_price}</div><div>now {p.ltp}</div>
@@ -398,11 +398,11 @@ export function PositionTab({ s, act }: { s: State; act: Act }) {
     <div className="space-y-3">
       <Card title={`NIFTY ${p.strike} ${p.opt_type} · ${p.strategy_name}`}
         right={<Badge tone={call ? "up" : "down"}>BOUGHT {p.lots} lot{p.lots > 1 ? "s" : ""} · {p.qty}</Badge>}>
-        <div className={`font-mono text-4xl font-semibold tabular-nums ${pnlColor(p.unrealized_net)}`}>{inr(p.unrealized_net)}</div>
+        <div className={`font-mono text-4xl font-semibold tabular-nums transition-colors duration-300 ${pnlColor(p.unrealized_net)}`}><Rolling value={p.unrealized_net} format={(n) => inr(n)} /></div>
         <div className="mt-1 text-xs text-mute">live net P&amp;L incl. est. charges {inr(p.est_charges)} · {call ? "bullish" : "bearish"} · {p.why}</div>
         <div className="mt-4 grid grid-cols-2 gap-3">
           <Stat label="Premium paid" value={p.entry_price.toFixed(2)} />
-          <Stat label="Premium now" value={p.ltp.toFixed(2)} />
+          <Stat label="Premium now" value={<Rolling value={p.ltp} format={(n) => n.toFixed(2)} />} />
           {p.hands_off ? (<>
             <Stat label="Stop" value="you exit" />
             <Stat label="Target" value="you exit" />

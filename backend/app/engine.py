@@ -1297,6 +1297,15 @@ class Engine:
                         "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()] if not df.empty else []}
         return out
 
+    def pos_tick(self) -> Optional[dict]:
+        """Small, frequent update for the open position (the app animates between these)."""
+        p = self.pos
+        if p is None:
+            return None
+        und = self.hub.last_tick.get(UNDERLYING) or self.hub.last_tick.get(self.s.index_symbol)
+        return {"type": "pos", "symbol": p.symbol, "ltp": p.ltp, "unrealized_net": p.unrealized,
+                "underlying_ltp": und.ltp if und else None, "peak": p.extra.get("peak")}
+
     def state(self) -> dict:
         now = self.now()
         self.risk.new_day(now.date())
