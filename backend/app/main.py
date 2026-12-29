@@ -596,6 +596,7 @@ async def scalp(body: ScalpBody, _: str = Depends(require_session)):
         raise HTTPException(400, "stop must be 1–100 points")
     res = await A.engine.quick_scalp(body.opt_type, body.lots, body.target_points, body.stop_points)
     if not res.get("ok"):
+        A.engine.event("WARN", f"Quick Scalp {body.opt_type} refused: {res.get('error')}")
         raise HTTPException(400, res.get("error", "scalp rejected"))
     return res
 
@@ -605,6 +606,7 @@ async def manual_entry(body: ManualEntryBody, _: str = Depends(require_session))
     res = await A.engine.manual_entry(body.strike, body.opt_type, body.lots, body.stop_points,
                                       body.expiry, body.nifty_stop)
     if not res.get("ok"):
+        A.engine.event("WARN", f"manual order {body.opt_type} refused: {res.get('error')}")
         raise HTTPException(400, res.get("error", "manual entry rejected"))
     return res
 
