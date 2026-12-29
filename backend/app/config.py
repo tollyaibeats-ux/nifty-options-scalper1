@@ -178,6 +178,7 @@ class Settings(BaseModel):
     algo_id: Optional[str] = None
 
     # ---------------- infra ----------------
+    manual_hands_off: bool = False         # Quick Scalp / manual trades: no auto exits at all (you exit yourself)
     auto_resume_paper: bool = True         # paper: switch auto-trading back on after a restart
     record_ticks: bool = True              # save every live tick to data/ticks/YYYY-MM-DD.csv.gz
     tick_dir: str = "./data/ticks"

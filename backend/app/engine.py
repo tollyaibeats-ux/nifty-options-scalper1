@@ -518,7 +518,9 @@ class Engine:
             und_room = (und.ltp - plan.underlying_stop) * sig.side.sign if und else 0
             worst = -net_pnl(price, plan.stop - 2 * s.slippage_ticks_per_side * tick, plan.qty, 0.0,
                              s.brokerage_per_order)[0]
-            if und_room <= 0 or price - plan.stop < 2 * tick or worst > (s.max_loss_per_trade or 0) * 1.05:
+            hands_off = s.manual_hands_off and sig.strategy in ("MANUAL", "SCALP")
+            if und_room <= 0 or price - plan.stop < 2 * tick or (
+                    not hands_off and worst > (s.max_loss_per_trade or 0) * 1.05):
                 self.event("INFO", f"{plan.symbol}: price moved before entry; skipped, no order sent")
                 return
             self.risk.record_order_attempt(now)
@@ -571,6 +573,11 @@ class Engine:
             extra_txt = f" (judged on candle close, broker stop {hard})" if hard != stop else ""
             self.event("INFO", f"BOUGHT {qty} {plan.symbol} @ {entry} stop {stop}{extra_txt} target {target} "
                                f"[{sig.strategy}: {sig.reason}]")
+            if s.manual_hands_off and sig.strategy in ("MANUAL", "SCALP"):
+                # fully manual: no resting stop, no target, no time stop, no square-off – you exit yourself
+                self.pos.extra["hands_off"] = True
+                self.phase = "OPEN"
+                return
             buf = s.stop_limit_buffer_ticks * tick
             sl_req = dict(symbol=plan.symbol, side="SELL", qty=qty, order_type="SL", trigger_price=hard,
                           price=round(max(tick, hard - buf), 2), tag=(intent[:18] + "SL"), exchange="NFO")
@@ -614,6 +621,9 @@ class Engine:
                     await self._exit_locked("sl_missing")
                 return
         s = self.s
+        if p.extra.get("hands_off"):
+            p.extra["peak"] = max(p.extra.get("peak", p.entry_price), p.ltp)
+            return                    # fully manual trade: only EXIT NOW closes it
         if p.extra.get("split") is not None and p.ltp >= p.extra["split"]:
             async with self.lock:
                 await self._sell_half(p)
@@ -698,7 +708,7 @@ class Engine:
         """Checks made only on a CLOSED 1-minute candle (STOP_ON_CLOSE): NIFTY invalidation, the first
         premium stop, and profit locks. The wider broker stop keeps guarding in between."""
         p, s = self.pos, self.s
-        if p is None or not s.stop_on_close:
+        if p is None or not s.stop_on_close or p.extra.get("hands_off"):
             return
         reason = ""
         if s.stop_basis != "premium":
@@ -1163,7 +1173,7 @@ class Engine:
         if entry * qty > cash * s.capital_utilisation:
             return {"ok": False, "error": f"cost ₹{entry*qty:,.0f} > usable cash ₹{cash*s.capital_utilisation:,.0f}"}
         risk = -net_pnl(entry, stop - 2 * slip, qty, 0.0, s.brokerage_per_order)[0]
-        if risk > s.max_loss_per_trade:
+        if risk > s.max_loss_per_trade and not (s.manual_hands_off and tag in ("MANUAL", "SCALP")):
             return {"ok": False, "error": f"risk ₹{risk:,.0f} > max loss per trade ₹{s.max_loss_per_trade:,.0f}; "
                                           f"use fewer lots or a tighter stop"}
         if not await asyncio.to_thread(self._broker_ok):
@@ -1308,6 +1318,7 @@ class Engine:
                    "underlying_ltp": und.ltp if und else None, "underlying_stop": None if p.extra.get("no_underlying_stop") else p.extra.get("underlying_stop"),
                    "why": p.extra.get("why", ""), "entry_time": p.entry_time.strftime("%H:%M:%S"),
                    "time_left_sec": max(0, int(self.s.max_hold_minutes * 60 - held)),
+                   "hands_off": bool(p.extra.get("hands_off")),
                    "initial_stop": p.extra.get("initial_stop"), "peak": p.extra.get("peak"),
                    "be_price": p.extra.get("be_price"),
                    "stop_state": ("trailing" if p.stop > (p.extra.get("be_price") or 1e18) + 1e-9 else

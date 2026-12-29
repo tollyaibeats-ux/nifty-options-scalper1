@@ -403,15 +403,21 @@ export function PositionTab({ s, act }: { s: State; act: Act }) {
         <div className="mt-4 grid grid-cols-2 gap-3">
           <Stat label="Premium paid" value={p.entry_price.toFixed(2)} />
           <Stat label="Premium now" value={p.ltp.toFixed(2)} />
-          <Stat label={`Stop · ${p.stop_state}`} value={p.stop.toFixed(2)}
-            className={p.stop_state === "initial" ? "text-down" : "text-up"} />
-          <Stat label="Target (premium)" value={p.target.toFixed(2)} className="text-up" />
+          {p.hands_off ? (<>
+            <Stat label="Stop" value="you exit" />
+            <Stat label="Target" value="you exit" />
+          </>) : (<>
+            <Stat label={`Stop · ${p.stop_state}`} value={p.stop.toFixed(2)}
+              className={p.stop_state === "initial" ? "text-down" : "text-up"} />
+            <Stat label="Target (premium)" value={p.target.toFixed(2)} className="text-up" />
+          </>)}
           <Stat label="NIFTY now" value={p.underlying_ltp?.toFixed(2) ?? "—"} />
           <Stat label="NIFTY exit level" value={p.underlying_stop != null ? p.underlying_stop.toFixed(2) : "—"} className="text-down" />
-          <Stat label="Time stop in" value={`${mm}:${ss}`} className={p.time_left_sec < 120 ? "text-warn" : ""} />
+          <Stat label="Time stop in" value={p.hands_off ? "off" : `${mm}:${ss}`} className={!p.hands_off && p.time_left_sec < 120 ? "text-warn" : ""} />
           <Stat label="Best premium" value={p.peak?.toFixed(2) ?? "—"} />
           <Stat label="Breakeven at" value={p.be_price?.toFixed(2) ?? "—"} />
-          <Stat label="Broker SL" value={p.stop_order_id ? "resting ✓" : "MISSING"} className={p.stop_order_id ? "text-up" : "text-down"} />
+          <Stat label="Broker SL" value={p.hands_off ? "none – fully manual" : p.stop_order_id ? "resting ✓" : "MISSING"}
+            className={p.hands_off ? "text-warn" : p.stop_order_id ? "text-up" : "text-down"} />
         </div>
         <p className="mt-3 text-[11px] text-mute">Expiry {p.expiry} · {p.symbol} · entered {p.entry_time}</p>
       </Card>
