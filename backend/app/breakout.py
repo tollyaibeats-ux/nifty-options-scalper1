@@ -60,6 +60,7 @@ class Alert:
     est: bool = False               # outcome estimated from futures (no option ticks)
     best: float = 0.0
     worst: float = 0.0
+    test: bool = False              # a test alert: not counted, not followed, not saved
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items()}
@@ -91,7 +92,8 @@ class BreakoutScanner:
         c = self.cfg
         today = [b for b in closed if b["ts"].date() == now.date() and b["ts"].time() >= OR_START]
         orb = [b for b in today if b["ts"].time() < OR_END]
-        ch: dict = {"time_ok": self.in_window(now.time()), "alerts_today": len(self.alerts),
+        real = [a for a in self.alerts if not a.test]
+        ch: dict = {"time_ok": self.in_window(now.time()), "alerts_today": len(real),
                     "ltp": ltp, "spot": spot}
         self.checks = ch
         if live is None or len(today) < max(c.box_bars, 1) or len(orb) < 5:
@@ -119,7 +121,7 @@ class BreakoutScanner:
         ch["ce"], ch["pe"] = up, dn
         cool = self.last_alert is not None and (now - self.last_alert).total_seconds() < c.cooldown_sec
         ch["cooldown"] = cool
-        if not ch["time_ok"] or cool or len(self.alerts) >= c.max_per_day or not ch["compressed"] or not spot:
+        if not ch["time_ok"] or cool or len(real) >= c.max_per_day or not ch["compressed"] or not spot:
             return None
         side = "CE" if all(up.values()) else "PE" if all(dn.values()) else None
         if side is None:
@@ -137,7 +139,7 @@ class BreakoutScanner:
         """Settle open alerts (+target / −stop / 2-minute time exit). opt_px: symbol → option LTP."""
         c, done = self.cfg, []
         for a in self.alerts:
-            if a.result:
+            if a.result or a.test:
                 continue
             px = opt_px.get(a.symbol) if a.symbol else None
             if a.entry_px is None and px:
@@ -161,6 +163,19 @@ class BreakoutScanner:
                 a.result_at = now.strftime("%H:%M:%S")
                 done.append(a)
         return done
+
+
+    def test_alert(self, now: datetime, side: str, spot: float, fut: float) -> Alert:
+        """A clearly marked TEST alert in the real format (does not use the lock or the daily count)."""
+        self._new_day(now)
+        c = self.cfg
+        atm = round(spot / c.step) * c.step
+        strike = int(atm - c.step if side == "CE" else atm + c.step)
+        text = (f"TEST · BUY NIFTY {strike} {side} | Spot: {spot:.2f} | Vol: 2.0x | SL: -{c.sl_pts:g} pts | "
+                f"Target: +{c.target_pts:g} pts | Max Hold: {c.hold_sec // 60} mins")
+        a = Alert(now, side, strike, round(spot, 2), fut, 2.0, fut, fut, fut, text, result="test", test=True)
+        self.alerts.append(a)
+        return a
 
 
 class BreakoutLog:

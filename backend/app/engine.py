@@ -1347,6 +1347,19 @@ class Engine:
                 self.event("INFO", f"breakout {done.strike} {done.side}: {done.result} "
                                    f"{done.result_pts:+.1f} pts{' (est.)' if done.est else ''}")
 
+    def breakout_test(self, side: str) -> dict:
+        spot = self._spot()
+        t = self.hub.last_tick.get(UNDERLYING)
+        if not spot:
+            return {"ok": False, "error": "no NIFTY price yet"}
+        a = self.breakout.test_alert(self.now(), side, spot, t.ltp if t else spot)
+        exp = self._expiry(self.now().date())
+        c = self.chain.contract(exp, float(a.strike), a.side) if (self.chain and exp) else None
+        a.symbol = c.tradingsymbol if c else None
+        self.event("INFO", f"⚡ {a.text}")
+        n = self.on_breakout(a) if self.on_breakout else 0
+        return {"ok": True, "alert": a.to_dict(), "pushed_to": n}
+
     def breakout_state(self) -> dict:
         sc = self.breakout
         return {"checks": sc.checks, "cfg": sc.cfg.__dict__,

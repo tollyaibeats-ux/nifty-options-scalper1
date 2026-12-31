@@ -153,7 +153,8 @@ class App:
             broker.cash_fn = self.account.balance        # the ₹ challenge balance – no refills
         eng = Engine(s, self.store, feed, broker)
         eng.account = self.account
-        eng.on_breakout = lambda a: self.push.send(f"⚡ BUY NIFTY {a.strike} {a.side}", a.text, "breakout")
+        eng.on_breakout = lambda a: self.push.send(f"⚡ {'TEST · ' if a.test else ''}BUY NIFTY {a.strike} {a.side}",
+                                                   a.text, "breakout")
         return eng
 
     def notify(self, title: str, body: str, tag: str = "scalper") -> int:
@@ -532,6 +533,16 @@ async def breakout(_: str = Depends(require_session)):
     st = await asyncio.to_thread(A.engine.breakout_state)
     st["simulated"] = A.engine.feed.is_simulated
     return st
+
+
+@app.post("/api/breakout/test/{side}")
+async def breakout_test(side: str, _: str = Depends(require_session)):
+    if side not in ("CE", "PE"):
+        raise HTTPException(400, "side must be CE or PE")
+    res = await asyncio.to_thread(A.engine.breakout_test, side)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error"))
+    return res
 
 
 class BreakoutBuy(BaseModel):

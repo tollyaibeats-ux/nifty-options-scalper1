@@ -75,3 +75,14 @@ def test_follow_up_estimates_from_futures_without_option_ticks():
     a = sc.evaluate(at(9, 35, 40), closed, live, 25528, 25480.0)
     sc.follow(at(9, 36, 0), {}, 25528 - 14)                     # futures −14 → option ≈ −8.4
     assert a.result == "stop" and a.est
+
+
+def test_test_alert_is_not_counted_or_followed():
+    sc = BreakoutScanner()
+    t = sc.test_alert(at(9, 30), "PE", 25440.0, 25460.0)
+    assert t.test and t.strike == 25500 and t.text.startswith("TEST · BUY NIFTY 25500 PE")
+    closed = quiet_morning()
+    live = bar(at(9, 35), 25505, 25530, 25504, 25528, 2500)
+    a = sc.evaluate(at(9, 35, 40), closed, live, 25528, 25480.0)    # test did not start the 3-minute lock
+    assert a is not None and sc.checks["alerts_today"] == 0
+    assert sc.follow(at(9, 40), {}, 25528) and t.result == "test"

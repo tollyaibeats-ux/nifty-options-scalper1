@@ -12,7 +12,7 @@ type Checks = {
 type Alert = {
   ts: string; side: "CE" | "PE"; strike: number; spot: number; vol_x: number; text: string; symbol?: string | null;
   entry_px?: number | null; result?: string | null; result_pts?: number | null; result_at?: string | null;
-  est?: boolean; best?: number; worst?: number;
+  est?: boolean; best?: number; worst?: number; test?: boolean;
 };
 type Br = { checks: Checks; cfg: Record<string, number>; alerts: Alert[]; history: Alert[]; simulated: boolean };
 
@@ -20,6 +20,7 @@ const hhmm = (t: string) => t.slice(11, 19);
 const Tick = ({ ok }: { ok?: boolean }) => <span className={ok ? "text-up" : "text-mute"}>{ok ? "✓" : "✗"}</span>;
 
 function Result({ a }: { a: Alert }) {
+  if (a.test) return <span className="text-mute">test</span>;
   if (!a.result) return <span className="text-warn">following…</span>;
   const tone = a.result === "target" ? "text-up" : a.result === "stop" ? "text-down" : (a.result_pts ?? 0) >= 0 ? "text-up" : "text-down";
   return <span className={tone}>{a.result} {(a.result_pts ?? 0) > 0 ? "+" : ""}{a.result_pts?.toFixed(1)}{a.est ? "*" : ""}</span>;
@@ -42,13 +43,21 @@ export function BreakoutTab() {
     setBusy(false);
   };
 
+  const test = async (side: "CE" | "PE") => {
+    setMsg("");
+    try {
+      const r = await api<{ pushed_to: number }>(`/api/breakout/test/${side}`, {});
+      setMsg(`Test ${side} signal sent – ${r.pushed_to} phone(s) alerted`); load();
+    } catch (e) { setMsg((e as Error).message); }
+  };
+
   if (!d) return <p className="p-10 text-center text-mute">{err || "Loading…"}</p>;
   const c = d.checks;
   const latest = d.alerts[0];
   const fresh = latest && Date.now() - new Date(latest.ts).getTime() < 3 * 60_000;
   const today = new Date().toLocaleDateString("en-CA");
   const past = d.history.filter((h) => h.ts.slice(0, 10) !== today);
-  const settled = [...d.alerts.filter((a) => a.result), ...past];
+  const settled = [...d.alerts.filter((a) => a.result && !a.test), ...past];
   const tot = settled.reduce((s, a) => s + (a.result_pts ?? 0), 0);
   const wins = settled.filter((a) => (a.result_pts ?? 0) > 0).length;
 
@@ -61,7 +70,7 @@ export function BreakoutTab() {
             <span>{latest.symbol ?? "contract not found"}{latest.entry_px ? ` @ ${latest.entry_px}` : ""}</span>
             <Result a={latest} />
           </div>
-          {!latest.result && (
+          {!latest.result && !latest.test && (
             <div className="mt-3"><Btn onClick={() => buy(latest)} disabled={busy}>{busy ? "Buying…" : `Paper BUY ${latest.strike} ${latest.side}`}</Btn></div>
           )}
           {msg && <p className="mt-2 text-xs text-mute">{msg}</p>}
@@ -77,6 +86,11 @@ export function BreakoutTab() {
         <p className="mt-2 text-xs text-mute">Signals only 9:20–10:45 and 1:45–3:10. Alerts come to your phone too.</p>
         {d.simulated && <p className="mt-1 text-xs text-warn">Practice prices – log in to Kite for real signals.</p>}
         {c.note && <p className="mt-1 text-xs text-mute">{c.note}</p>}
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <button onClick={() => test("CE")} className="rounded-lg border border-line py-2 text-xs">Send test CE signal</button>
+          <button onClick={() => test("PE")} className="rounded-lg border border-line py-2 text-xs">Send test PE signal</button>
+        </div>
+        {msg && !fresh && <p className="mt-2 text-xs text-mute">{msg}</p>}
       </Card>
 
       {c.ce && c.pe && (
