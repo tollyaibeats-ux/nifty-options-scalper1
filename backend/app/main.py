@@ -22,6 +22,7 @@ from .broker.paper import PaperBroker
 from .config import Settings
 from .engine import LIVE_CONFIRM_PHRASE, Engine
 from .marketdata import IST, KiteFeed, SimulatedFeed
+from .breakout_backtest import log_report as breakout_bt_report
 from .opening_backtest import log_report as open_bt_report
 from .opening_candle import fetch as opening_fetch, log_report as opening_log_report
 from .paper_account import PaperAccount
@@ -234,6 +235,7 @@ async def lifespan(app: FastAPI):
     A._sent_task = asyncio.create_task(A.sentiment.loop())
     asyncio.create_task(_opening_log_once())
     asyncio.create_task(_breakout_test_once())
+    asyncio.create_task(_breakout_bt_once())
     yield
     for t in (A._wd_task, A._hist_task, A._sent_task):
         if t:
@@ -487,6 +489,21 @@ async def supertrend_api(tf: int = 5, n: int = 10, mult: float = 3.0, _: str = D
 _opening_cache: dict = {}
 
 
+async def _breakout_bt_once(delay: float = 15):
+    """BREAKOUT_BT_ONCE=<new value>: backtest the breakout alerts (needs a valid Kite login) and log the results."""
+    token = os.getenv("BREAKOUT_BT_ONCE", "").strip()
+    if not token or A.store.get("breakout_bt_token") == token:
+        return
+    await asyncio.sleep(delay)
+    if not (A.kite_token_valid() and A.kite is not None):
+        return
+    try:
+        await asyncio.to_thread(breakout_bt_report, A.kite, logging.getLogger("breakout"), 60)
+        A.store.put("breakout_bt_token", token)
+    except Exception as e:
+        logging.getLogger("breakout").warning("breakout backtest failed: %s", e)
+
+
 async def _breakout_test_once():
     """BREAKOUT_TEST_ONCE=<new value>: 30 s after start, send one test CE and one test PE signal."""
     token = os.getenv("BREAKOUT_TEST_ONCE", "").strip()
@@ -731,6 +748,7 @@ async def kite_callback(request: Request, request_token: str = "", status: str =
     A.store.put("kite_login_at", datetime.now(IST).isoformat(timespec="seconds"))
     if A.engine.phase == "IDLE" and A.engine.pos is None:
         await A.restart_engine(live=False)
+    asyncio.create_task(_breakout_bt_once(delay=5))
     return RedirectResponse("/?kite=connected")
 
 
