@@ -39,8 +39,10 @@ def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0) -> dict:
             sign = 1 if a.side == "CE" else -1
             entry = live["close"]
             res, pts, best, worst = None, 0.0, 0.0, 0.0
-            nxt = bars[i + 1:i + 1 + max(1, cfg.hold_sec // 60)]
+            nxt = bars[i + 1:] if cfg.hold_sec <= 0 else bars[i + 1:i + 1 + max(1, cfg.hold_sec // 60)]
+            mins = 0
             for b in nxt:
+                mins += 1
                 fav = cfg.delta * sign * ((b["high"] if sign > 0 else b["low"]) - entry)
                 adv = cfg.delta * sign * (entry - (b["low"] if sign > 0 else b["high"]))
                 best, worst = max(best, fav), max(worst, adv)
@@ -57,7 +59,8 @@ def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0) -> dict:
             pts -= slip
             trades.append({"date": d.isoformat(), "time": live["ts"].strftime("%H:%M"), "side": a.side,
                            "fut": entry, "vol_x": a.vol_x, "result": res, "opt_pts": round(pts, 2),
-                           "rupees": round(pts * QTY - CHARGES), "best": round(best, 1), "worst": round(worst, 1)})
+                           "rupees": round(pts * QTY - CHARGES), "best": round(best, 1), "worst": round(worst, 1),
+                           "minutes": mins})
     n = len(trades)
     days = len({t["date"] for t in trades})
     out = {"slip": slip, "alerts": n, "days_with_alerts": days,
@@ -70,6 +73,10 @@ def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0) -> dict:
                     "avg_rupees": round(sum(t["rupees"] for t in trades) / n),
                     "ce": sum(t["side"] == "CE" for t in trades), "pe": sum(t["side"] == "PE" for t in trades),
                     "morning": sum(t["time"] < "11:00" for t in trades)})
+        hit = sorted(t["minutes"] for t in trades if t["result"] == "target")
+        if hit:
+            out.update({"target_minutes_median": hit[len(hit) // 2],
+                        "target_within_5min": sum(m <= 5 for m in hit), "target_within_15min": sum(m <= 15 for m in hit)})
     out["trades"] = trades
     return out
 
@@ -102,6 +109,11 @@ def fetch_fut_minutes(kite, days=60):
 def log_report(kite, log, days=60):
     rows = fetch_fut_minutes(kite, days)
     log.info("breakout-bt data %d candles, %d days", len(rows), len({r["date"].date() for r in rows}))
+    for tgt in (7.0, 8.0):                                  # no time limit: target, −8 stop or end of day
+        for slip in (0.0, 1.0):
+            r = run(rows, BreakoutCfg(target_pts=tgt, hold_sec=0), slip=slip)
+            log.info("breakout-bt nolimit target %s %s", tgt,
+                     json.dumps({k: v for k, v in r.items() if k != "trades"}))
     for slip in (0.0, 1.0):
         r = run(rows, slip=slip)
         log.info("breakout-bt summary %s", json.dumps({k: v for k, v in r.items() if k != "trades"}))
