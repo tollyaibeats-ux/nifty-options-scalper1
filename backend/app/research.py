@@ -73,14 +73,22 @@ def fetch_data(kite, out: Path, days: int = 730) -> dict:
             (("fut", fut), ("spot", spot), ("vix", vix))}
 
 
-def load(dirp: Path) -> pd.DataFrame:
-    f = pd.read_csv(dirp / "fut.csv.gz", parse_dates=["date"])
+def load(dirp: Path, source: str = "fut") -> pd.DataFrame:
+    """source "fut": near-month futures with real volume (Kite keeps only the current contract: ~2 months).
+    source "spot": NIFTY 50 index, ~2 years, but no volume – VWAP becomes the session average of the typical
+    price and every volume rule is switched off (those variants then simply produce no trades)."""
+    if source == "spot":
+        f = pd.read_csv(dirp / "spot.csv.gz", parse_dates=["date"])
+        f["volume"] = 1.0
+        f["spot"] = f["close"]
+    else:
+        f = pd.read_csv(dirp / "fut.csv.gz", parse_dates=["date"])
+        try:
+            sp = pd.read_csv(dirp / "spot.csv.gz", parse_dates=["date"])[["date", "close"]].rename(columns={"close": "spot"})
+            f = f.merge(sp, on="date", how="left")
+        except FileNotFoundError:
+            f["spot"] = np.nan
     f = f[(f["date"].dt.time >= time(9, 15)) & (f["date"].dt.time <= time(15, 29))].copy()
-    try:
-        s = pd.read_csv(dirp / "spot.csv.gz", parse_dates=["date"])[["date", "close"]].rename(columns={"close": "spot"})
-        f = f.merge(s, on="date", how="left")
-    except FileNotFoundError:
-        f["spot"] = np.nan
     try:
         v = pd.read_csv(dirp / "vix.csv.gz", parse_dates=["date"])
         vd = v.groupby(v["date"].dt.date)["close"].last()
@@ -88,7 +96,6 @@ def load(dirp: Path) -> pd.DataFrame:
     except FileNotFoundError:
         f["vix_prev"] = np.nan
     f = f.reset_index(drop=True)
-    # drop days with too few candles (data holes, special sessions)
     cnt = f.groupby(f["date"].dt.date)["close"].transform("size")
     return f[cnt >= 300].reset_index(drop=True)
 
@@ -169,6 +176,8 @@ def prep(df: pd.DataFrame) -> pd.DataFrame:
     d["cci"] = (tp - tpm) / (0.015 * md.replace(0, np.nan))
     d["vavg10"] = v.rolling(10).mean().shift(1)
     d["vx"] = v / d["vavg10"].replace(0, np.nan)
+    if float(v.std()) == 0.0:                     # index data: no volume → volume rules never fire
+        d["vx"] = np.nan
     d["roc3"] = c - c.shift(3)
     d["body"] = (c - o)
     rng = (h - l).replace(0, np.nan)
@@ -657,9 +666,11 @@ def ml_study(d: pd.DataFrame, ex: Exit, log) -> dict:
 
 
 # =============================================================== the study
-def run(dirp: Path, log=print) -> dict:
+def run(dirp: Path, log=print, source: str = "spot", do_ml: bool = True) -> dict:
     t0 = _time.time()
-    raw = load(dirp)
+    _log = log
+    log = lambda m: _log(m.replace("research ", f"research[{source}] ", 1))
+    raw = load(dirp, source)
     d = prep(raw)
     is_m, oos_m, n_is, n_oos, cut = split_days(d)
     n_days = n_is + n_oos
@@ -688,6 +699,14 @@ def run(dirp: Path, log=print) -> dict:
                                           "oos": {k: m_oos.get(k) for k in ("trades", "win_pct", "exp", "pf", "max_dd")},
                                           "A": rows[-1]["A_oos"]["exp"], "x": rows[-1]["expiry"]["exp"]}, ensure_ascii=False))
     R["stage1"] = rows
+    pairs = [(r["is"]["exp"], r["oos"]["exp"]) for r in rows if r["is"].get("trades", 0) >= 40 and r["oos"].get("trades", 0) >= 20]
+    if len(pairs) >= 10:
+        a = pd.Series([p[0] for p in pairs]).rank()
+        b = pd.Series([p[1] for p in pairs]).rank()
+        R["overfit"] = {"variants": len(pairs), "is_oos_rank_corr": round(float(a.corr(b)), 2),
+                        "oos_positive": sum(p[1] > 0 for p in pairs),
+                        "top10_is_oos_positive": sum(p[1] > 0 for p in sorted(pairs, reverse=True)[:10])}
+        log("research overfit " + json.dumps(R["overfit"]))
     # ---- top 20 by in-sample expectancy (≥ 40 in-sample trades), judged out-of-sample
     elig = [r for r in rows if r["is"].get("trades", 0) >= 40]
     top20 = sorted(elig, key=lambda r: r["is"]["exp"], reverse=True)[:20]
@@ -827,10 +846,10 @@ def run(dirp: Path, log=print) -> dict:
         R["modelA_best"][x["family"]] = {k: m.get(k) for k in ("trades", "win_pct", "exp", "net", "max_dd")}
     log("research modelA " + json.dumps(R["modelA_best"], ensure_ascii=False))
     # ---- machine learning vs rules
-    R["ml"] = ml_study(d, base, log)
+    R["ml"] = ml_study(d, base, log) if do_ml else {}
     R["seconds"] = round(_time.time() - t0)
     log(f"research done in {R['seconds']} s")
-    (dirp / "results.json").write_text(json.dumps(R, default=str, ensure_ascii=False))
+    (dirp / f"results_{source}.json").write_text(json.dumps(R, default=str, ensure_ascii=False))
     return R
 
 
@@ -838,4 +857,6 @@ if __name__ == "__main__":
     import logging
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     lg = logging.getLogger("research")
-    run(Path(sys.argv[1]), log=lambda s: (lg.info(s), sys.stdout.flush()))
+    emit = lambda s: (lg.info(s), sys.stdout.flush())
+    for src in (sys.argv[2] if len(sys.argv) > 2 else "fut,spot").split(","):
+        run(Path(sys.argv[1]), log=emit, source=src, do_ml=(src == "spot"))
