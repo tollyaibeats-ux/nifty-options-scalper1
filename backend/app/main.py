@@ -233,6 +233,7 @@ async def lifespan(app: FastAPI):
     A._wd_task = asyncio.create_task(A.watchdog.run())
     A._sent_task = asyncio.create_task(A.sentiment.loop())
     asyncio.create_task(_opening_log_once())
+    asyncio.create_task(_breakout_test_once())
     yield
     for t in (A._wd_task, A._hist_task, A._sent_task):
         if t:
@@ -484,6 +485,22 @@ async def supertrend_api(tf: int = 5, n: int = 10, mult: float = 3.0, _: str = D
 
 
 _opening_cache: dict = {}
+
+
+async def _breakout_test_once():
+    """BREAKOUT_TEST_ONCE=<new value>: 30 s after start, send one test CE and one test PE signal."""
+    token = os.getenv("BREAKOUT_TEST_ONCE", "").strip()
+    if not token or A.store.get("breakout_test_token") == token:
+        return
+    await asyncio.sleep(30)
+    for side in ("CE", "PE"):
+        try:
+            res = await asyncio.to_thread(A.engine.breakout_test, side)
+            logging.getLogger("breakout").info("test %s signal: %s", side, res)
+        except Exception as e:
+            logging.getLogger("breakout").warning("test %s signal failed: %s", side, e)
+        await asyncio.sleep(5)
+    A.store.put("breakout_test_token", token)
 
 
 async def _opening_log_once():
