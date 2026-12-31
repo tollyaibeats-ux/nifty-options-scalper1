@@ -22,7 +22,8 @@ def _days(rows):
         yield d, sorted(by[d], key=lambda r: r["date"])
 
 
-def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0) -> dict:
+def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0, first_only: bool = False,
+        morning_only: bool = False) -> dict:
     cfg = cfg or BreakoutCfg()
     trades = []
     for d, cs in _days(rows):
@@ -35,6 +36,10 @@ def run(rows, cfg: BreakoutCfg | None = None, slip: float = 0.0) -> dict:
             now = live["ts"] + timedelta(seconds=59)
             a = sc.evaluate(now, bars[:i], live, live["close"], spot=live["close"])
             if a is None:
+                continue
+            if morning_only and live["ts"].time() >= time(11, 0):
+                continue
+            if first_only and any(t["date"] == d.isoformat() for t in trades):
                 continue
             sign = 1 if a.side == "CE" else -1
             entry = live["close"]
@@ -109,11 +114,16 @@ def fetch_fut_minutes(kite, days=60):
 def log_report(kite, log, days=60):
     rows = fetch_fut_minutes(kite, days)
     log.info("breakout-bt data %d candles, %d days", len(rows), len({r["date"].date() for r in rows}))
-    for tgt in (7.0, 8.0):                                  # no time limit: target, −8 stop or end of day
-        for slip in (0.0, 1.0):
-            r = run(rows, BreakoutCfg(target_pts=tgt, hold_sec=0), slip=slip)
-            log.info("breakout-bt nolimit target %s %s", tgt,
-                     json.dumps({k: v for k, v in r.items() if k != "trades"}))
+    for stp in (5.0, 8.0):                                  # no time limit: target, stop or end of day
+        for tgt in (7.0, 8.0):
+            for name, fo, mo in (("all", False, False), ("first", True, False), ("morning", False, True),
+                                 ("first+morning", True, True)):
+                for slip in (0.0, 1.0):
+                    r = run(rows, BreakoutCfg(target_pts=tgt, sl_pts=stp, hold_sec=0), slip=slip,
+                            first_only=fo, morning_only=mo)
+                    keep = ("alerts", "targets", "stops", "win_pct", "net_rupees", "avg_rupees", "target_minutes_median")
+                    log.info("breakout-bt v2 %s", json.dumps({"stop": stp, "target": tgt, "filter": name, "slip": slip,
+                                                               **{k: r.get(k) for k in keep}}))
     for slip in (0.0, 1.0):
         r = run(rows, slip=slip)
         log.info("breakout-bt summary %s", json.dumps({k: v for k, v in r.items() if k != "trades"}))
