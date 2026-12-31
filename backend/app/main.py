@@ -5,6 +5,8 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -236,6 +238,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_opening_log_once())
     asyncio.create_task(_breakout_test_once())
     asyncio.create_task(_breakout_bt_once())
+    asyncio.create_task(_research_once())
     yield
     for t in (A._wd_task, A._hist_task, A._sent_task):
         if t:
@@ -504,6 +507,35 @@ async def _breakout_bt_once(delay: float = 15):
         logging.getLogger("breakout").warning("breakout backtest failed: %s", e)
 
 
+async def _research_once(delay: float = 20):
+    """RESEARCH_ONCE=<new value>: download ~2 years of NIFTY minute data (needs Kite), then run the research
+    study in its own low-priority process so the live engine is not slowed. Results go to the log."""
+    token = os.getenv("RESEARCH_ONCE", "").strip()
+    if not token or A.store.get("research_token") == token:
+        return
+    await asyncio.sleep(delay)
+    if not (A.kite_token_valid() and A.kite is not None):
+        return
+    lg = logging.getLogger("research")
+    out = Path(A.s.tick_dir).parent / "research"
+    try:
+        from .research import fetch_data
+        info = await asyncio.to_thread(fetch_data, A.kite, out, int(os.getenv("RESEARCH_DAYS", "730")))
+        lg.info("research fetched %s", info)
+        A.store.put("research_token", token)
+        cmd = [sys.executable, "-m", "app.research", str(out)]
+        if shutil.which("nice"):
+            cmd = ["nice", "-n", "15"] + cmd
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(Path(__file__).parent.parent))
+        while line := await proc.stdout.readline():
+            lg.info(line.decode(errors="replace").rstrip()[:6000])
+        lg.info("research process exit %s", await proc.wait())
+    except Exception as e:
+        lg.warning("research failed: %s", e)
+
+
 async def _breakout_test_once():
     """BREAKOUT_TEST_ONCE=<new value>: 30 s after start, send one test CE and one test PE signal."""
     token = os.getenv("BREAKOUT_TEST_ONCE", "").strip()
@@ -749,6 +781,7 @@ async def kite_callback(request: Request, request_token: str = "", status: str =
     if A.engine.phase == "IDLE" and A.engine.pos is None:
         await A.restart_engine(live=False)
     asyncio.create_task(_breakout_bt_once(delay=5))
+    asyncio.create_task(_research_once(delay=10))
     return RedirectResponse("/?kite=connected")
 
 
