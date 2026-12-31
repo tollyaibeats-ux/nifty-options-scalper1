@@ -153,6 +153,7 @@ class App:
             broker.cash_fn = self.account.balance        # the ₹ challenge balance – no refills
         eng = Engine(s, self.store, feed, broker)
         eng.account = self.account
+        eng.on_breakout = lambda a: self.push.send(f"⚡ BUY NIFTY {a.strike} {a.side}", a.text, "breakout")
         return eng
 
     def notify(self, title: str, body: str, tag: str = "scalper") -> int:
@@ -521,6 +522,36 @@ async def opening(days: int = 30, csv: bool = False, _: str = Depends(require_se
         return Response("\n".join(lines) + "\n", media_type="text/csv",
                         headers={"Content-Disposition": "attachment; filename=nifty_first_5min.csv"})
     return data
+
+
+# ---------------------------------------------------------------- breakout alerts
+@app.get("/api/breakout")
+async def breakout(_: str = Depends(require_session)):
+    if not A.engine:
+        raise HTTPException(503, "engine not running")
+    st = await asyncio.to_thread(A.engine.breakout_state)
+    st["simulated"] = A.engine.feed.is_simulated
+    return st
+
+
+class BreakoutBuy(BaseModel):
+    side: str
+    strike: int
+    lots: Optional[int] = None
+
+
+@app.post("/api/breakout/buy")
+async def breakout_buy(body: BreakoutBuy, _: str = Depends(require_session)):
+    """One tap from an alert: paper-buy that exact strike (counted as your manual trade)."""
+    if body.side not in ("CE", "PE"):
+        raise HTTPException(400, "side must be CE or PE")
+    cfg = A.engine.breakout.cfg
+    lots = body.lots or A.s.scalp_lots
+    res = await A.engine.manual_entry(float(body.strike), body.side, lots, cfg.sl_pts, target_points=cfg.target_pts)
+    if not res.get("ok"):
+        A.engine.event("WARN", f"breakout buy {body.strike} {body.side} refused: {res.get('error')}")
+        raise HTTPException(400, res.get("error", "rejected"))
+    return res
 
 
 @app.get("/api/sentiment/csv")

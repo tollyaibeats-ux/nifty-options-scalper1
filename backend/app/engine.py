@@ -37,6 +37,7 @@ from .filters import (OptionQuote, breakeven_price, compute_target, lock_stop, t
 from .indicators import build_features
 from .marketdata import UNDERLYING, MarketHub
 from .models import OrderUpdate, PositionState, Side, Signal, TradePlan, TradeRecord
+from .breakout import Alert, BreakoutLog, BreakoutScanner
 from .momentum import Levels, MomentumDetector, PriceWindow
 from .options import option_type_for, pick_strike, round_tick
 from .risk import MANUAL_STRATEGIES, RiskManager
@@ -82,6 +83,11 @@ class Engine:
         self.opt_win: dict[str, PriceWindow] = {}    # option premiums (subscribed strikes around ATM)
         self._lv_cache: Optional[tuple] = None
         self.momo_recent: deque = deque(maxlen=30)   # bursts seen today (newest first)
+        # breakout alerts (alerts only): see breakout.py
+        self.breakout = BreakoutScanner()
+        self.breakout_log = BreakoutLog(Path(self.s.tick_dir).parent / "breakout_alerts.jsonl")
+        self.on_breakout = None                      # callback(Alert) – phone push, set by the app
+        self._restore_breakout()
 
     # =============================================================== lifecycle
     def now(self) -> datetime:
@@ -232,6 +238,10 @@ class Engine:
         minute = now.replace(second=0, microsecond=0)
         if self.s.momentum_enabled:
             await self._momentum_tick(now)
+        try:
+            self._breakout_tick(now)
+        except Exception:                                   # alerts must never disturb trading
+            log.exception("breakout scan failed")
         if self.pos is not None and self.phase in ("OPEN", "EXIT_FAILED"):
             await self._monitor(now)
         if self.pending is not None and self.phase == "IDLE":
@@ -1296,6 +1306,52 @@ class Engine:
                         "change_pct": round((ltp / prev_close - 1) * 100, 2),
                         "spark": [round(x, 2) for x in df["close"].iloc[-90:].tolist()] if not df.empty else []}
         return out
+
+    # =============================================================== breakout alerts
+    def _restore_breakout(self) -> None:
+        """After a restart, keep today's alert count, cooldown and results."""
+        today = self.now().date().isoformat()
+        rows = [r for r in self.breakout_log.read(2) if r.get("ts", "")[:10] == today]
+        if not rows:
+            return
+        sc = self.breakout
+        sc.day, sc.alerts = today, []
+        for r in rows:
+            r = dict(r)
+            r["ts"] = datetime.fromisoformat(r["ts"])
+            sc.alerts.append(Alert(**{k: v for k, v in r.items() if k in Alert.__dataclass_fields__}))
+        sc.last_alert = max(a.ts for a in sc.alerts)
+
+    def _breakout_tick(self, now: datetime) -> None:
+        t = self.hub.last_tick.get(UNDERLYING)
+        if t is None:
+            return
+        live = self.hub.current.get(UNDERLYING)
+        a = self.breakout.evaluate(now, self.hub.bars.get(UNDERLYING, []), live, t.ltp, self._spot())
+        if a is not None:
+            exp = self._expiry(now.date())
+            c = self.chain.contract(exp, float(a.strike), a.side) if (self.chain and exp) else None
+            if c is not None:
+                a.symbol = c.tradingsymbol
+                self.feed.ensure_options([c.tradingsymbol])
+                lt = self.hub.last_tick.get(c.tradingsymbol)
+                a.entry_px = lt.ltp if lt else None
+            self.event("INFO", f"⚡ BREAKOUT {a.text}")
+            if self.on_breakout:
+                asyncio.get_running_loop().run_in_executor(None, self.on_breakout, a)
+        if any(x.result is None for x in self.breakout.alerts):
+            px = {x.symbol: self.hub.last_tick[x.symbol].ltp for x in self.breakout.alerts
+                  if x.result is None and x.symbol and x.symbol in self.hub.last_tick}
+            for done in self.breakout.follow(now, px, t.ltp):
+                self.breakout_log.write(done)
+                self.event("INFO", f"breakout {done.strike} {done.side}: {done.result} "
+                                   f"{done.result_pts:+.1f} pts{' (est.)' if done.est else ''}")
+
+    def breakout_state(self) -> dict:
+        sc = self.breakout
+        return {"checks": sc.checks, "cfg": sc.cfg.__dict__,
+                "alerts": [a.to_dict() for a in reversed(sc.alerts)],
+                "history": list(reversed(self.breakout_log.read(30)))}
 
     def pos_tick(self) -> Optional[dict]:
         """Small, frequent update for the open position (the app animates between these)."""
